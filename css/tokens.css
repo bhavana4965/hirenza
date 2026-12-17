@@ -1,0 +1,92 @@
+/* Hirenza — generated from tokens.json */
+:root, [data-theme="light"] {
+  --hz-primary: #7659d9;
+  --hz-primary-dark: #5141a8;
+  --hz-deep-purple: #473582;
+  --hz-secondary: #574da3;
+  --hz-lavender: #a995ff;
+  --hz-on-primary: #ffffff;
+  --hz-bg: #f8f7fc;
+  --hz-surface: #ffffff;
+  --hz-border: #e8e5f0;
+  --hz-border-input: #dcd8e8;
+  --hz-border-control: #8a86a0;
+  --hz-row-hover: #f8f6fd;
+  --hz-sidebar: var(--hz-deep-purple);
+  --hz-text-primary: #252238;
+  --hz-text-secondary: #6f6b7d;
+  --hz-text-disabled: #a6a2b2;
+  --hz-success: #16865c;
+  --hz-warning: #d99122;
+  --hz-error: #d64545;
+  --hz-info: #3478c8;
+  --hz-status-applied-bg: #eef2ff;
+  --hz-status-applied-fg: #4f46a5;
+  --hz-status-screening-bg: #f0eafe;
+  --hz-status-screening-fg: #7659d9;
+  --hz-status-screening-fg-aa: #6f51d7;
+  --hz-status-assessment-pending-bg: #fff5e5;
+  --hz-status-assessment-pending-fg: #a66a14;
+  --hz-status-assessment-pending-fg-aa: #9b6313;
+  --hz-status-assessment-completed-bg: #e6f5ef;
+  --hz-status-assessment-completed-fg: #16865c;
+  --hz-status-assessment-completed-fg-aa: #147b54;
+  --hz-status-shortlisted-bg: #e6f5ef;
+  --hz-status-shortlisted-fg: #16865c;
+  --hz-status-shortlisted-fg-aa: #147b54;
+  --hz-status-interview-scheduled-bg: #eaf2ff;
+  --hz-status-interview-scheduled-fg: #3478c8;
+  --hz-status-interview-scheduled-fg-aa: #306eb8;
+  --hz-status-on-hold-bg: #f3f1f5;
+  --hz-status-on-hold-fg: #6f6b7d;
+  --hz-status-rejected-bg: #fdecec;
+  --hz-status-rejected-fg: #c53c3c;
+  --hz-status-onboarding-bg: #e8f6f6;
+  --hz-status-onboarding-fg: #167d83;
+  --hz-status-onboarding-fg-aa: #15797f;
+  --hz-shadow-card: 0 2px 8px rgba(39, 30, 75, 0.06);
+  --hz-shadow-modal: 0 12px 32px rgba(39, 30, 75, 0.14);
+}
+:root {
+  --hz-space-1: 4px;
+  --hz-space-2: 8px;
+  --hz-space-3: 12px;
+  --hz-space-4: 16px;
+  --hz-space-5: 20px;
+  --hz-space-6: 24px;
+  --hz-space-8: 32px;
+  --hz-space-10: 40px;
+  --hz-space-12: 48px;
+  --hz-space-16: 64px;
+  --hz-sidebar-width: 248px;
+  --hz-sidebar-collapsed: 72px;
+  --hz-topnav-height: 64px;
+  --hz-content-max: 1440px;
+  --hz-radius-sm: 6px;
+  --hz-radius-md: 8px;
+  --hz-radius-lg: 12px;
+  --hz-radius-xl: 16px;
+  --hz-button-height: 40px;
+  --hz-button-height-lg: 44px;
+  --hz-control-height: 44px;
+  --hz-textarea-min: 100px;
+  --hz-choice-size: 20px;
+  --hz-table-header-height: 48px;
+  --hz-table-row-height: 56px;
+  --hz-pagination-control: 40px;
+  --font-sans: "Open Sans", system-ui, sans-serif;
+}
+
+.display { font-family: var(--font-sans); font-size: 36px; line-height: 44px; font-weight: 700; }
+.h1 { font-family: var(--font-sans); font-size: 30px; line-height: 40px; font-weight: 700; }
+.h2 { font-family: var(--font-sans); font-size: 24px; line-height: 32px; font-weight: 600; }
+.h3 { font-family: var(--font-sans); font-size: 20px; line-height: 28px; font-weight: 600; }
+.h4 { font-family: var(--font-sans); font-size: 18px; line-height: 26px; font-weight: 600; }
+.body-lg { font-family: var(--font-sans); font-size: 16px; line-height: 24px; font-weight: 400; }
+.body { font-family: var(--font-sans); font-size: 14px; line-height: 22px; font-weight: 400; }
+.body-sm { font-family: var(--font-sans); font-size: 13px; line-height: 20px; font-weight: 400; }
+.caption { font-family: var(--font-sans); font-size: 12px; line-height: 18px; font-weight: 400; }
+.button { font-family: var(--font-sans); font-size: 14px; line-height: 20px; font-weight: 600; }
+.label { font-family: var(--font-sans); font-size: 14px; line-height: 20px; font-weight: 600; }
+.table-header { font-family: var(--font-sans); font-size: 13px; line-height: 20px; font-weight: 600; }
+.metric { font-family: var(--font-sans); font-size: 30px; line-height: 40px; font-weight: 700; }

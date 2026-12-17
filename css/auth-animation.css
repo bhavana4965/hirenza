@@ -1,0 +1,13 @@
+/* Hirenza auth screens: slow fade animation on the purple panel (rings, glow, illustration).
+   Load AFTER auth.css. Opacity only, so it is smooth and cheap. Pure CSS: no JavaScript needed.
+   If you do not see it moving: (1) check this file is loaded on the page, (2) the OS "reduce motion" /
+   "show animations" setting disables it by design (see the media query at the bottom). */
+.au__ring{will-change:opacity;animation:au-fade 7s ease-in-out infinite alternate}
+.au__brand>.au__ring:nth-of-type(2){animation-duration:9s;animation-delay:-3s}
+.au__brand>.au__ring:nth-of-type(3){animation-duration:11s;animation-delay:-6s}
+.au__brand::after{will-change:opacity;animation:au-glow 8s cubic-bezier(.37,0,.63,1) infinite alternate}
+.au__brand .au__artbox{will-change:opacity;animation:au-float 6s ease-in-out infinite alternate}
+@keyframes au-float{from{opacity:.5}to{opacity:1}}
+@keyframes au-fade{from{opacity:.2}to{opacity:1}}
+@keyframes au-glow{from{opacity:.4}to{opacity:1}}
+@media (prefers-reduced-motion:reduce){.au__ring,.au__brand::after,.au__brand .au__artbox{animation:none}}

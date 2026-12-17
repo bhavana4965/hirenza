@@ -1,0 +1,144 @@
+/* Hirenza auth screens (Login, Register, Forgot password). Scoped to .au / .au__* so it will not touch existing pages.
+   Requires css/tokens.css and css/components.css loaded first. */
+html,body{margin:0;padding:0;max-width:100%;overflow-x:hidden}
+.au{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);min-height:100vh;min-height:100dvh;width:100%;background:var(--hz-surface);color:var(--hz-text-primary);font-family:var(--font-sans)}
+.au *{box-sizing:border-box}
+.au__main{display:flex;flex-direction:column;padding:clamp(14px,2.2vh,28px) clamp(28px,4vw,56px);min-width:0}
+.au__in{width:100%;max-width:420px;margin:0 auto;display:flex;flex-direction:column;flex:1;min-width:0}
+.au__logo{display:block;width:168px;flex:none}
+.au__logo img{display:block;width:100%;height:auto}
+.au__logo--w{display:none}
+.au__body{flex:1;display:flex;flex-direction:column;justify-content:center;padding:clamp(6px,1.4vh,20px) 0}
+.au__title{margin:0 0 6px;color:var(--hz-deep-purple);font-size:clamp(24px,2.2vw,30px);line-height:1.25}
+.au__sub{margin:0 0 clamp(12px,2vh,26px);color:var(--hz-text-secondary)}
+.au__form{display:flex;flex-direction:column;gap:clamp(10px,1.5vh,18px);margin:0}
+.au__row{display:flex;align-items:center;justify-content:space-between;gap:10px 16px;flex-wrap:wrap}
+.au__two{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:clamp(10px,1.4vh,16px) 14px}
+.au__full{width:100%}
+.au__alt{margin:clamp(12px,1.6vh,20px) 0 0;text-align:center;color:var(--hz-text-secondary)}
+.au__note{margin:clamp(10px,1.5vh,16px) 0 0;padding:10px 14px;border-radius:var(--hz-radius-md);background:var(--hz-bg);border:1px solid var(--hz-border);color:var(--hz-text-secondary)}
+.au__foot{padding-top:clamp(10px,1.4vh,18px);color:var(--hz-text-secondary)}
+.lnk{color:var(--hz-primary-dark);font-weight:600;text-decoration:none;border-radius:4px}
+.lnk:hover{text-decoration:underline}
+.lnk:focus-visible{outline:2px solid var(--hz-primary);outline-offset:2px;box-shadow:0 0 0 5px var(--hz-focus-halo)}
+.au__back{display:inline-flex;align-items:center;gap:8px;min-height:40px;margin-top:6px;justify-content:center}
+.au__formlogo{display:block;width:clamp(146px,11vw,176px);height:auto;margin:0 0 clamp(12px,2vh,22px)}
+.au__brandlogo{display:block;width:176px;height:auto}
+.pw{position:relative}
+.pw .hz-input{padding-right:48px}
+.pw__btn{position:absolute;top:0;right:0;width:44px;height:100%;display:flex;align-items:center;justify-content:center;background:none;border:0;border-radius:var(--hz-radius-md);color:var(--hz-text-secondary);cursor:pointer}
+.pw__btn:hover{color:var(--hz-text-primary)}
+.au__stepcap{margin:0 0 6px;color:var(--hz-text-secondary)}
+.au__segs{display:flex;gap:8px;margin-bottom:clamp(14px,2vh,22px)}
+.au__seg{flex:1;height:4px;border-radius:4px;background:var(--hz-border)}
+.au__seg.on{background:var(--hz-primary)}
+.au__otp{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:10px}
+.au__otp .hz-input{height:50px;padding:0;text-align:center;font-size:20px;font-weight:600}
+.au__okmsg{padding:10px 14px;border-radius:var(--hz-radius-md);background:var(--hz-status-shortlisted-bg);color:var(--hz-status-shortlisted-fg-aa);font-size:14px;line-height:20px;font-weight:600}
+.au__resend{margin:0;text-align:center;color:var(--hz-text-secondary)}
+.au__ok{width:60px;height:60px;border-radius:50%;background:var(--hz-status-shortlisted-bg);color:var(--hz-status-shortlisted-fg-aa);display:flex;align-items:center;justify-content:center;margin-bottom:18px}
+.au__brand{position:relative;margin:16px 16px 16px 0;border-radius:var(--hz-radius-xl);background:var(--hz-gradient-brand);color:var(--hz-on-primary);padding:clamp(28px,4.5vh,52px);display:flex;flex-direction:column;justify-content:space-between;gap:clamp(16px,2.5vh,32px);overflow:hidden;min-width:0;max-height:calc(100vh - 32px);max-height:calc(100dvh - 32px)}
+.au__brand::before{content:"";position:absolute;inset:0;background:linear-gradient(90deg,rgba(71,53,130,.6),rgba(71,53,130,0) 72%)}
+.au__brand>*{position:relative;z-index:1}
+.au__ring{position:absolute;border-radius:50%;border:1px solid rgba(255,255,255,.2);z-index:0;will-change:opacity;animation:au-fade 7s ease-in-out infinite alternate}
+.au__brand>.au__ring:nth-of-type(2){animation-duration:9s;animation-delay:-3s}
+.au__brand>.au__ring:nth-of-type(3){animation-duration:11s;animation-delay:-6s}
+.au__brand::after{content:"";position:absolute;inset:0;z-index:0;pointer-events:none;background:radial-gradient(circle at 72% 68%,rgba(255,255,255,.2),rgba(255,255,255,0) 55%);will-change:opacity;animation:au-glow 8s cubic-bezier(.37,0,.63,1) infinite alternate}
+@keyframes au-float{from{opacity:.5}to{opacity:1}}
+@keyframes au-fade{from{opacity:.2}to{opacity:1}}
+@keyframes au-glow{from{opacity:.4}to{opacity:1}}
+@media (prefers-reduced-motion:reduce){.au__ring,.au__brand::after,.au__brand .au__artbox{animation:none}}
+.au__brand .au__artbox{position:absolute;right:0;bottom:0;width:88%;max-width:820px;z-index:0;pointer-events:none;will-change:opacity;animation:au-float 6s ease-in-out infinite alternate}
+.au__brand .au__art{display:block;width:100%;height:auto;-webkit-mask-image:radial-gradient(ellipse 72% 72% at 58% 55%,#000 45%,transparent 100%);mask-image:radial-gradient(ellipse 72% 72% at 58% 55%,#000 45%,transparent 100%)}
+.au__pill{display:inline-flex;padding:6px 12px;border-radius:999px;background:rgba(255,255,255,.18);font-size:13px;line-height:20px;font-weight:600;margin-bottom:16px}
+.au__head{margin:0 0 12px;max-width:460px}
+.au__bsub{margin:0;max-width:400px;color:var(--hz-on-primary)}
+.au__card{align-self:flex-end;width:min(340px,100%);background:var(--hz-surface);color:var(--hz-text-primary);border-radius:var(--hz-radius-lg);padding:20px;box-shadow:var(--hz-shadow-modal)}
+.au__card-h{display:flex;align-items:center;justify-content:space-between;gap:12px;margin-bottom:8px;flex-wrap:wrap}
+.au__list{list-style:none;margin:0;padding:0}
+.au__list li{display:flex;align-items:center;gap:12px;padding:8px 0;font-size:14px;line-height:22px;color:var(--hz-text-secondary)}
+.au__dot{flex:none;width:20px;height:20px;border-radius:50%;border:1.5px solid var(--hz-border-control);display:flex;align-items:center;justify-content:center}
+.au__list li.done .au__dot{background:var(--hz-status-shortlisted-bg);border-color:transparent;color:var(--hz-status-shortlisted-fg-aa)}
+.au__list li.now{color:var(--hz-primary-dark);font-weight:600}
+.au__list li.now .au__dot{border:5px solid var(--hz-primary);background:var(--hz-surface)}
+
+/* 1920px+ large monitors */
+@media (min-width:1600px){
+.au__main{padding:36px 80px}
+.au__in{max-width:440px}
+.au__brand{margin:24px 24px 24px 0;padding:64px}
+.au__head{font-size:44px;line-height:52px;max-width:560px}
+.au__bsub{font-size:18px;line-height:28px;max-width:480px}
+.au__card{width:min(400px,100%)}
+}
+
+/* Standard laptops (1366x768, 1280x800, short desktop viewports): guarantee zero vertical scroll on login, register & forgot */
+@media (min-width:1024px) and (max-height:860px){
+.au__main{padding:14px 40px}
+.au__body{padding:4px 0}
+.au__formlogo{width:146px;margin-bottom:10px}
+.au__title{font-size:26px;line-height:32px;margin-bottom:4px}
+.au__sub{margin-bottom:14px;font-size:14px;line-height:20px}
+.au__form{gap:10px}
+.au--register .hz-field{gap:4px}
+.au--register .hz-input{height:38px}
+.au--register .hz-field__help{font-size:12px;line-height:16px}
+.au--register .hz-btn--lg{height:40px}
+.au__alt{margin-top:10px;font-size:13px}
+.au__note{margin-top:10px;padding:8px 12px;font-size:12px;line-height:18px}
+.au__foot{padding-top:8px}
+.au__brand{margin:12px 12px 12px 0;padding:32px 36px;max-height:calc(100vh - 24px);max-height:calc(100dvh - 24px)}
+.au__head{font-size:32px;line-height:40px}
+}
+@media (min-width:1024px) and (max-height:760px){
+.au__main{padding:10px 36px}
+.au__formlogo{width:132px;margin-bottom:6px}
+.au__title{font-size:24px;line-height:30px}
+.au__sub{margin-bottom:10px;font-size:14px;line-height:20px}
+.au__form{gap:10px}
+.au--register .au__form{gap:9px}
+.au--register .hz-input{height:38px}
+.au--register .pw__btn{height:38px;width:38px}
+.au--register .hz-btn--lg{height:40px}
+.au--register .au__alt{margin-top:8px}
+.au__foot{padding-top:6px}
+.au__brand{margin:12px 12px 12px 0;padding:24px 30px;gap:12px}
+.au__head{font-size:28px;line-height:36px}
+}
+
+@media (max-width:1279px){
+.au__main{padding:20px 36px}
+.au__brand{padding:36px}
+}
+
+/* Tablet (768px - 1023px) */
+@media (max-width:1023px){
+.au{grid-template-columns:minmax(0,1fr);grid-template-rows:auto 1fr}
+.au__brand{order:-1;margin:14px 16px 0;padding:20px 24px;gap:12px;justify-content:flex-start;max-height:none}
+.au__brand .au__pill,.au__brand .au__bsub,.au__brand .au__card,.au__brand .au__artbox{display:none}
+.au__brand .au__logo--w{display:block}
+.au__brandlogo{width:148px}
+.au__head{font-size:22px;line-height:30px;margin:0;max-width:540px}
+.au__logo--c{display:none}
+.au__main{padding:16px 28px 20px}
+.au__body{padding:12px 0}
+.au__sub{margin-bottom:18px}
+}
+
+/* Mobile (<= 639px) */
+@media (max-width:639px){
+.au{grid-template-rows:1fr}
+.au__brand{display:none}
+.au__logo--c{display:block}
+.au__main{padding:18px 18px 16px}
+.au__body{padding:8px 0;justify-content:flex-start}
+.au__formlogo{width:144px;margin-bottom:16px}
+.au__title{font-size:24px;line-height:32px}
+.au__sub{margin-bottom:16px;font-size:14px;line-height:20px}
+.au__form{gap:14px}
+.au__two{grid-template-columns:minmax(0,1fr);gap:14px}
+.au__otp{gap:6px}
+.au__otp .hz-input{height:44px;font-size:18px}
+.au__note{padding:10px 12px;font-size:12px;line-height:18px}
+.au__foot{padding-top:14px;text-align:center}
+}

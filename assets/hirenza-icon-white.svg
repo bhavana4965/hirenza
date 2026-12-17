@@ -1,0 +1,106 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="102 102 196 196">
+  <defs>
+    <style>
+      .cls-1 {
+        fill: url(#linear-gradient-2);
+      }
+
+      .cls-2 {
+        fill: #574da3;
+      }
+
+      .cls-3 {
+        fill: #fff;
+      }
+
+      .cls-4 {
+        fill: url(#linear-gradient-8);
+        opacity: .47;
+      }
+
+      .cls-5 {
+        fill: url(#linear-gradient-4);
+      }
+
+      .cls-6 {
+        fill: #7659d9;
+      }
+
+      .cls-7 {
+        isolation: isolate;
+      }
+
+      .cls-8 {
+        fill: url(#linear-gradient-7);
+      }
+
+      .cls-9 {
+        fill: url(#linear-gradient-6);
+      }
+
+      .cls-10 {
+        fill: url(#linear-gradient);
+      }
+
+      .cls-11 {
+        fill: url(#linear-gradient-3);
+        mix-blend-mode: multiply;
+        opacity: .32;
+      }
+
+      .cls-12 {
+        fill: url(#linear-gradient-5);
+        opacity: .42;
+      }
+    </style>
+    <linearGradient id="linear-gradient" x1="352.15" y1="200" x2="380.48" y2="200" gradientTransform="translate(-126.35) skewX(-20.39)" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#df38ff"/>
+      <stop offset="1" stop-color="#ff39ff"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-2" x1="366.06" y1="233.18" x2="366.49" y2="177.57" gradientTransform="translate(-126.35) skewX(-20.39)" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7659d9"/>
+      <stop offset="1" stop-color="#7659d9"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-3" x1="172.45" y1="233.24" x2="172.88" y2="177.53" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#2a0056" stop-opacity="0"/>
+      <stop offset="1" stop-color="#8a0bff"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-4" x1="412.87" y1="200" x2="441.2" y2="200" xlink:href="#linear-gradient-2"/>
+    <linearGradient id="linear-gradient-5" x1="207.05" y1="200" x2="257.29" y2="200" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#8a0bff"/>
+      <stop offset="1" stop-color="#2a0056" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-6" x1="225.55" y1="142.27" x2="226.38" y2="200.65" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7659d9"/>
+      <stop offset="1" stop-color="#ff39ff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-7" x1="366.06" y1="233.18" x2="366.49" y2="177.57" gradientTransform="translate(-126.35) skewX(-20.39)" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7659d9"/>
+      <stop offset="1" stop-color="#ff39ff" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="linear-gradient-8" x1="134.72" y1="219.21" x2="265.28" y2="219.21" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#7659d9"/>
+      <stop offset="1" stop-color="#ff39ff" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <g class="cls-7">
+    <g id="Layer_1" data-name="Layer 1">
+      <g>
+        <circle class="cls-3" cx="200" cy="200" r="97.57"/>
+        <g>
+          <polygon class="cls-10" points="161.66 248.85 134.72 248.85 169.64 151.15 196.58 151.15 161.66 248.85"/>
+          <polygon class="cls-1" points="161.66 248.85 134.72 248.85 169.64 151.15 196.58 151.15 161.66 248.85"/>
+          <polygon class="cls-11" points="183.75 151.15 148.83 248.85 161.66 248.85 196.58 151.15 183.75 151.15"/>
+          <polygon class="cls-5" points="222.38 248.85 195.44 248.85 230.36 151.15 257.29 151.15 222.38 248.85"/>
+          <polygon class="cls-12" points="241.97 151.15 207.05 248.85 222.38 248.85 257.29 151.15 241.97 151.15"/>
+          <polygon class="cls-9" points="222.38 248.85 195.44 248.85 230.36 151.15 257.29 151.15 222.38 248.85"/>
+          <polygon class="cls-8" points="161.66 248.85 134.72 248.85 169.64 151.15 196.58 151.15 161.66 248.85"/>
+          <path class="cls-6" d="M134.72,248.85h26.94c15.04-40.46,77.39-55.58,103.61-55.58-22.09-5.13-104.16-15.44-130.55,55.58Z"/>
+          <path class="cls-2" d="M265.28,193.27c-14.61-2.85-92-4.7-116.44,55.58h12.83c15.04-40.46,77.39-55.58,103.61-55.58Z"/>
+          <path class="cls-4" d="M134.72,248.85h26.94c15.04-40.46,77.39-55.58,103.61-55.58-22.09-5.13-104.16-15.44-130.55,55.58Z"/>
+        </g>
+      </g>
+    </g>
+  </g>
+</svg>

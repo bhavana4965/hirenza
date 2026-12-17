@@ -1,0 +1,41 @@
+# Environment Variables & Secrets
+.env
+.env*.local
+
+# Python / Virtual Environment
+.venv/
+__pycache__/
+*.py[cod]
+
+# Node / Next.js
+node_modules/
+.next/
+out/
+
+# Database & Uploads
+*.db
+*.sqlite3
+uploads/*
+exports/*
+!.gitkeep
+
+# IDEs & System files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Hirenza: personal data and local artifacts (never commit)
+# Full DB dump contains real user/candidate data; mysql_schema.sql (schema only) is kept
+talentAssessmentDB.sql
+*.sql.bak
+# Real resumes and job descriptions
+ResumesJD/
+# Office lock files and logs
+~$*
+*.log
+error_log
+# Any other SQL data dumps (real user data)
+docs/DB Docs/talentassessmentdb*.sql
+# Scratch test that hard-codes real personal email addresses
+backend/scratch/test_account_creation_email_restrictions.py
