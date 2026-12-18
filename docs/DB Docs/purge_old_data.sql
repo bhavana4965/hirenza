@@ -7,7 +7,8 @@
 -- before running. Take a backup first.
 -- =====================================================================
 
-USE talentAssessmentDB;
+-- No USE statement: the script runs against the database named on the mysql command line
+-- (see "Run with" above), so it can also be run safely against a test copy.
 
 -- 1) Read in-app notifications older than 180 days
 DELETE FROM recruiter_notifications

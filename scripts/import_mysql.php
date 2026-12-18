@@ -1,6 +1,12 @@
 <?php
 declare(strict_types=1);
 
+// Command line only: this script empties tables before importing. Never runnable from the web.
+if (PHP_SAPI !== 'cli') {
+    http_response_code(404);
+    exit;
+}
+
 require_once dirname(__DIR__) . '/config.php';
 
 $dumpPath = dirname(__DIR__) . '/talentAssessmentDB.sql';

@@ -1,0 +1,2 @@
+# Command-line maintenance scripts only: never reachable from the web.
+Require all denied

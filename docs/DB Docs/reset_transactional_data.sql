@@ -26,7 +26,8 @@
 --    C:\xampp\mysql\bin\mysql -u root talentAssessmentDB < scripts\reset_transactional_data.sql
 -- =====================================================================
 
-USE talentAssessmentDB;
+-- No USE statement: the script runs against the database named on the mysql command line
+-- (see "Run with" above), so it can also be run safely against a test copy.
 
 -- Uses DELETE (not TRUNCATE) in child-before-parent order, so it works with
 -- foreign key checks ON (e.g. phpMyAdmin's "Enable foreign key checks" option).
