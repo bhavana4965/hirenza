@@ -128,3 +128,11 @@ select.hz-input {
 
 /* Logo */
 .hz-logo { display: block; height: auto; }
+
+/* Interview progress chips (Evaluation Reports). Always loaded, not only with the interview pop-up. */
+.hz-iv-progress { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.hz-iv-chip { display: inline-flex; align-items: center; gap: 4px; font-size: 11px; line-height: 1; padding: 4px 7px; border-radius: 999px; border: 1px solid; white-space: nowrap; }
+.hz-iv-chip b { font-weight: 700; }
+
+/* Onboarding feedback date picker: future dates cannot be picked. */
+.v3 .hz-dp-days .hz-dp-day:disabled, .v3 .hz-dp-days .hz-dp-day:disabled:hover { opacity: .35; cursor: not-allowed; background: transparent !important; color: var(--hz-text-disabled, #9ca3af) !important; }

@@ -1,0 +1,6 @@
+# Uploaded files. Resumes, JDs and imports are served only through the app's checked
+# download routes (download-resume, download-jd). Only profile pictures are linked directly.
+Options -Indexes
+<If "%{REQUEST_URI} !~ m#/uploads/profiles/[^/]+\.(png|jpe?g|gif|webp)$#i">
+    Require all denied
+</If>
