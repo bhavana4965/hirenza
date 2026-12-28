@@ -46,6 +46,11 @@ $temp = implode('', $chars);
 
 $pdo->prepare('UPDATE users SET hashed_password=?, must_reset_password=1 WHERE id=?')
     ->execute([password_hash($temp, PASSWORD_BCRYPT), (int)$admin['id']]);
+// End every open session of this Admin (CONC-12). Skipped if the column does not exist yet.
+try {
+    $pdo->prepare('UPDATE users SET session_version = session_version + 1 WHERE id=?')->execute([(int)$admin['id']]);
+} catch (Throwable $ignored) {
+}
 try {
     $pdo->prepare("INSERT INTO audit_log (action, entity_type, entity_id, details) VALUES ('admin_password_reset_cli','user',?,?)")
         ->execute([(int)$admin['id'], '{"source":"scripts/reset_admin_password.php"}']);

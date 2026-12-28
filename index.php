@@ -4,6 +4,23 @@ require_once __DIR__ . '/config.php';
 require_once __DIR__ . '/ai.php';
 
 /**
+ * FILE-05 (Group E): no raw PHP warning reaches the page in production (errors still go to the PHP error log).
+ * APP_ENV in .env: development / dev / local keep display_errors as php.ini sets it; anything else (or unset) = production.
+ * A POST larger than post_max_size arrives with empty $_POST/$_FILES and PHP's startup warning already buffered: drop it.
+ */
+if (PHP_SAPI !== 'cli') {
+    if (!in_array(strtolower(app_env('APP_ENV', 'production')), ['development', 'dev', 'local'], true)) {
+        @ini_set('display_errors', '0');
+        @ini_set('log_errors', '1');
+    }
+    if (post_body_too_large()) {
+        while (ob_get_level() > 0) {
+            ob_end_clean();
+        }
+    }
+}
+
+/**
  * PERF-02: gzip HTML and JSON responses. The decision is taken on the first output chunk: responses that already
  * set Content-Disposition, Content-Encoding or Content-Length (file downloads), or another Content-Type, pass unchanged.
  */
@@ -165,7 +182,7 @@ function build_linkedin_context_text(?string $linkedinText, ?array $extracted): 
 
 function upload_error_message(int $errorCode): string {
     return match ($errorCode) {
-        UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE => 'The uploaded file exceeds the maximum allowed size.',
+        UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE => upload_too_large_message(),
         UPLOAD_ERR_PARTIAL => 'The file was only partially uploaded. Please try again.',
         UPLOAD_ERR_NO_FILE => 'No file was uploaded.',
         UPLOAD_ERR_NO_TMP_DIR => 'Server error: missing temporary upload directory.',
@@ -1277,14 +1294,8 @@ function extract_candidate_contact_from_resume(string $text, ?string $filename =
         $name = $extractNameFromBlock($linkedinText, false, true);
     }
 
-    if ($allowFilenameFallback && $name === '' && $filename) {
-        $base = pathinfo($filename, PATHINFO_FILENAME);
-        $base = preg_replace('/^(?:resume|cv|linkedin|profile)\s*[-_\s]*\s*/i', '', $base) ?? $base;
-        $base = preg_replace('/\s*[-_\s]*(?:resume|cv|profile|document)(?:\s*\d+)?$/i', '', $base) ?? $base;
-        $base = preg_replace('/\s*\([^)]*\)\s*$/', '', $base) ?? $base;
-        $base = trim((string)preg_replace('/[_-]+/', ' ', $base));
-        if ($base !== '' && !preg_match('/^\d+$/', $base)) $name = $base;
-    }
+    // FILE-03: the file name is never used as the candidate name ($allowFilenameFallback is kept for callers but ignored).
+    // When no name is found the resume is saved as "Name not found" and flagged for the recruiter to enter it.
 
     $detectedLinkedinUrl = $linkedinUrl ? normalize_linkedin_url($linkedinUrl) : null;
     if ($detectedLinkedinUrl === null) {
@@ -2679,6 +2690,1351 @@ function ensure_round13_schema(PDO $db): void {
  *  - clients.notify_candidates: per-client switch for candidate interview emails.
  */
 function ensure_fix_a_schema(PDO $db): void {}
+/** CAND-15: assessment links expire this many days after they are created (or extended). */
+const INVITATION_VALID_DAYS = 14;
+/** CAND-13: one password rule for every form. */
+const PASSWORD_MIN_LENGTH = 12;
+
+/**
+ * Group E fixes (December 2026):
+ *  - users.session_version (CONC-12): copied into the session at sign-in; a session whose copy is older is signed out.
+ *  - assessment_invitations.expires_at (CAND-15). Unsubmitted invitations present at migration time get a fresh
+ *    14-day window from today, so links already sent keep working. Rows with NULL use created_at + 14 days.
+ */
+function ensure_fix_e_schema(PDO $db): void {
+    $version = '2026_12_fix_e_v1';
+    $chk = $db->prepare('SELECT 1 FROM schema_migrations WHERE version=?');
+    $chk->execute([$version]);
+    if ($chk->fetchColumn()) {
+        return;
+    }
+    try {
+        if (!db_has_column($db, 'users', 'session_version')) {
+            $db->exec('ALTER TABLE users ADD COLUMN session_version INT NOT NULL DEFAULT 0');
+        }
+        if (!db_has_column($db, 'assessment_invitations', 'expires_at')) {
+            $db->exec('ALTER TABLE assessment_invitations ADD COLUMN expires_at DATETIME NULL AFTER created_at');
+        }
+        $db->exec("UPDATE assessment_invitations SET expires_at = NOW() + INTERVAL " . INVITATION_VALID_DAYS . " DAY WHERE COALESCE(status,'') <> 'submitted' AND (expires_at IS NULL OR expires_at < NOW() + INTERVAL " . INVITATION_VALID_DAYS . " DAY)");
+        $db->prepare('INSERT IGNORE INTO schema_migrations (version) VALUES (?)')->execute([$version]);
+    } catch (Throwable $e) {
+        error_log('Hirenza fix E migration failed: ' . $e->getMessage());
+    }
+}
+
+/** CONC-12: end every other session of this user. Returns the new version (store it in your own session to stay signed in). */
+function bump_session_version(PDO $db, int $userId): int {
+    if ($userId <= 0) return 0;
+    try {
+        $db->prepare('UPDATE users SET session_version = session_version + 1 WHERE id=?')->execute([$userId]);
+        $st = $db->prepare('SELECT session_version FROM users WHERE id=? LIMIT 1');
+        $st->execute([$userId]);
+        return (int)$st->fetchColumn();
+    } catch (Throwable $e) {
+        error_log('Hirenza session version bump failed: ' . $e->getMessage());
+        return 0;
+    }
+}
+
+/** CAND-13: the password rule, used by register, forgot/reset, change, setup and recruiter-set candidate passwords. */
+function password_policy_hint(): string {
+    return 'Use at least ' . PASSWORD_MIN_LENGTH . ' characters, including an upper-case letter, a lower-case letter, a number and a symbol.';
+}
+function password_policy_error(): string {
+    return 'The password needs at least ' . PASSWORD_MIN_LENGTH . ' characters, including an upper-case letter, a lower-case letter, a number and a symbol.';
+}
+/** Same rule as password_meets_policy() as a JavaScript condition on variable v. */
+function password_policy_js_cond(): string {
+    return 'v.length>=' . PASSWORD_MIN_LENGTH . '&&/[A-Z]/.test(v)&&/[a-z]/.test(v)&&/[0-9]/.test(v)&&/[^A-Za-z0-9]/.test(v)';
+}
+
+/** FILE-05: php.ini size value ("40M") in bytes; 0 = no limit. */
+function hz_ini_bytes(string $v): int {
+    $v = trim($v);
+    if ($v === '') return 0;
+    $n = (float)$v;
+    switch (strtolower(substr($v, -1))) {
+        case 'g': $n *= 1024;
+        // no break
+        case 'm': $n *= 1024;
+        // no break
+        case 'k': $n *= 1024;
+    }
+    return (int)$n;
+}
+function upload_limit_bytes(): int {
+    $limits = array_filter([hz_ini_bytes((string)ini_get('post_max_size')), hz_ini_bytes((string)ini_get('upload_max_filesize'))]);
+    return $limits ? min($limits) : 0;
+}
+function upload_limit_mb(): int {
+    return max(1, (int)floor(upload_limit_bytes() / 1048576));
+}
+function upload_too_large_message(): string {
+    return 'The file is too large (maximum ' . upload_limit_mb() . ' MB).';
+}
+/** True for a POST whose body exceeded post_max_size (PHP then drops all fields and files). */
+function post_body_too_large(): bool {
+    if (($_SERVER['REQUEST_METHOD'] ?? '') !== 'POST' || !empty($_POST) || !empty($_FILES)) return false;
+    $max = hz_ini_bytes((string)ini_get('post_max_size'));
+    return $max > 0 && (int)($_SERVER['CONTENT_LENGTH'] ?? 0) > $max;
+}
+
+/** CAND-05: pages (GET action) and form actions (POST _action) a candidate account may use. Everything else is staff-only. */
+function candidate_allowed_actions(): array {
+    return [
+        'get' => ['candidate-dashboard', 'candidate-assessments', 'candidate-reports', 'report', 'candidate-assessment', 'public-report', 'profile', 'change-password', 'logout', 'verify-email', 'session-timeout', 'keep-alive', 'login', 'register', 'forgot', 'setup'],
+        'post' => ['change-password', 'profile', 'resend-verification', 'open-report', 'login', 'register', 'forgot-password', 'forgot-verify-otp', 'forgot-set-password', 'submit-assessment', 'start-assessment', 'assessment-heartbeat', 'assessment-release'],
+    ];
+}
+
+/** CAND-15: when the invitation link stops working ('Y-m-d H:i:s', database clock); '' when unknown. */
+function invitation_effective_expiry(array $inv): string {
+    if (!empty($inv['expires_at'])) return (string)$inv['expires_at'];
+    $created = (string)($inv['created_at'] ?? '');
+    if ($created === '' || ($ts = strtotime($created)) === false) return '';
+    return date('Y-m-d H:i:s', strtotime('+' . INVITATION_VALID_DAYS . ' days', $ts));
+}
+function hz_db_now(): string {
+    static $now = null;
+    if ($now === null) {
+        try { $now = (string)db()->query('SELECT NOW()')->fetchColumn(); } catch (Throwable $ignored) { $now = date('Y-m-d H:i:s'); }
+    }
+    return $now;
+}
+/** An unsubmitted, not yet started invitation past its expiry. A test already started can always be finished. */
+function invitation_is_expired(array $inv): bool {
+    if (strtolower((string)($inv['status'] ?? '')) === 'submitted' || !empty($inv['started_at'])) return false;
+    $exp = invitation_effective_expiry($inv);
+    return $exp !== '' && $exp < hz_db_now();
+}
+function invitation_expired_message(): string {
+    return 'This assessment link has expired. Ask your recruiter for a new one.';
+}
+
+/** BRW-01 */
+function assessment_cookies_blocked_message(): string {
+    return 'Cookies are blocked. Allow cookies for this site to take the assessment.';
+}
+
+/** REC-12: no usable email on file (missing, or an old @assessment.local placeholder). */
+function invitation_email_missing(string $email): bool {
+    $email = strtolower(trim($email));
+    return $email === '' || str_ends_with($email, '@assessment.local') || !filter_var($email, FILTER_VALIDATE_EMAIL);
+}
+function ensure_fix_f_schema(PDO $db): void {
+    // Group F: optimistic-concurrency versions (CONC-06/07/08), reopen history (ADM-06), disqualification
+    // state (REC-08), job status reason (AM-05/AM-11) and one-time form tokens (CONC-09).
+    $version = '2026_12_fix_f_v1';
+    $chk = $db->prepare('SELECT 1 FROM schema_migrations WHERE version=?');
+    $chk->execute([$version]);
+    if ($chk->fetchColumn()) {
+        return;
+    }
+    try {
+        if (!db_has_column($db, 'candidate_evaluation_reports', 'row_version')) {
+            $db->exec('ALTER TABLE candidate_evaluation_reports ADD COLUMN row_version INT NOT NULL DEFAULT 0, ADD COLUMN row_changed_by INT NULL, ADD COLUMN row_changed_at DATETIME NULL');
+        }
+        if (!db_has_column($db, 'candidate_evaluation_reports', 'reopened_at')) {
+            $db->exec('ALTER TABLE candidate_evaluation_reports ADD COLUMN reopened_at DATETIME NULL, ADD COLUMN reopen_history VARCHAR(500) NULL');
+        }
+        if (!db_has_column($db, 'candidate_resumes', 'row_version')) {
+            $db->exec('ALTER TABLE candidate_resumes ADD COLUMN row_version INT NOT NULL DEFAULT 0, ADD COLUMN row_changed_by INT NULL, ADD COLUMN row_changed_at DATETIME NULL');
+        }
+        if (!db_has_column($db, 'candidate_resumes', 'disqualified_at')) {
+            $db->exec('ALTER TABLE candidate_resumes ADD COLUMN disqualified_at DATETIME NULL, ADD COLUMN disqualified_by INT NULL, ADD COLUMN disq_prev_status VARCHAR(60) NULL');
+            // Candidates disqualified before this release: listed in Closed Candidates too (previous status unknown).
+            $db->exec("UPDATE candidate_resumes SET disqualified_at=COALESCE(status_updated_at, created_at, NOW()), disqualified_by=status_updated_by WHERE screening_status='Rejected' AND screening_notes LIKE 'Disqualified in recruiter screening%'");
+        }
+        if (!db_has_column($db, 'jd_uploads', 'status_reason')) {
+            $db->exec('ALTER TABLE jd_uploads ADD COLUMN status_reason VARCHAR(500) NULL, ADD COLUMN status_changed_by INT NULL, ADD COLUMN status_changed_at DATETIME NULL');
+        }
+        $db->exec("CREATE TABLE IF NOT EXISTS form_submissions (
+            token CHAR(32) NOT NULL PRIMARY KEY,
+            user_id INT NULL,
+            action VARCHAR(40) NOT NULL,
+            result_id INT NULL,
+            created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            KEY idx_form_sub_created (created_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+        $db->prepare('INSERT IGNORE INTO schema_migrations (version) VALUES (?)')->execute([$version]);
+    } catch (Throwable $e) {
+        error_log('Hirenza fix F migration failed: ' . $e->getMessage());
+    }
+}
+
+/** CONC-06/07/08: bump the version of a report or resume row after a change (in the same lock / transaction). A report change also ends the "Reopened" state (ADM-06). */
+function fixf_bump_version(PDO $db, string $table, int $id): void {
+    if ($id <= 0 || !in_array($table, ['candidate_evaluation_reports', 'candidate_resumes'], true)) {
+        return;
+    }
+    $extra = $table === 'candidate_evaluation_reports' ? ', reopened_at=NULL' : '';
+    $db->prepare("UPDATE {$table} SET row_version=row_version+1, row_changed_by=?, row_changed_at=NOW(){$extra} WHERE id=?")
+        ->execute([(int)(current_user()['id'] ?? 0) ?: null, $id]);
+}
+
+/**
+ * CONC-06/07/08: '' when the version a form was loaded with ($posted) is still the current one, otherwise
+ * "This candidate was changed by <name> at <time>. Reload to see the latest." Locks the row (FOR UPDATE) when
+ * called inside a transaction. A request without a version (older page, script) is not compared.
+ */
+function fixf_version_conflict(PDO $db, string $table, int $id, $posted): string {
+    if ($id <= 0 || !in_array($table, ['candidate_evaluation_reports', 'candidate_resumes'], true)) {
+        return '';
+    }
+    $st = $db->prepare("SELECT row_version, row_changed_by, row_changed_at FROM {$table} WHERE id=? FOR UPDATE");
+    $st->execute([$id]);
+    $cur = $st->fetch();
+    $posted = is_scalar($posted) ? trim((string)$posted) : '';
+    if (!$cur || $posted === '' || !ctype_digit($posted) || (int)$cur['row_version'] === (int)$posted) {
+        return '';
+    }
+    $who = '';
+    if (!empty($cur['row_changed_by'])) {
+        $u = $db->prepare('SELECT full_name FROM users WHERE id=?');
+        $u->execute([(int)$cur['row_changed_by']]);
+        $who = trim((string)$u->fetchColumn());
+    }
+    $when = !empty($cur['row_changed_at']) ? date('d M Y, h:i A', strtotime((string)$cur['row_changed_at'])) : 'a moment ago';
+    return 'This candidate was changed by ' . ($who !== '' ? $who : 'another user') . ' at ' . $when . '. Reload to see the latest.';
+}
+
+/** CONC-08 / CONC-10: one request at a time per candidate resume (screening decision, assessment links). Released at the end of the request. */
+function fixf_resume_lock(PDO $db, int $resumeId): void {
+    if ($resumeId <= 0) {
+        return;
+    }
+    try {
+        $st = $db->prepare('SELECT GET_LOCK(?, 20)');
+        $st->execute([substr('hz_' . DB_NAME . '_res_' . $resumeId, 0, 64)]);
+        $st->fetchColumn();
+    } catch (Throwable $e) {
+        error_log('Hirenza resume lock failed: ' . $e->getMessage());
+    }
+}
+
+function fixf_resume_unlock(PDO $db, int $resumeId): void {
+    if ($resumeId <= 0) {
+        return;
+    }
+    try {
+        $st = $db->prepare('SELECT RELEASE_LOCK(?)');
+        $st->execute([substr('hz_' . DB_NAME . '_res_' . $resumeId, 0, 64)]);
+        $st->fetchColumn();
+    } catch (Throwable $ignored) {
+    }
+}
+
+/** ADM-06: "Reopened" badge until the next action on the candidate, plus what was closed before the reopen. */
+function fixf_reopen_note(array $row, bool $badge = true): string {
+    $out = '';
+    $dec = strtolower(trim((string)($row['onboarding_decision'] ?? '')));
+    if ($badge && !empty($row['reopened_at']) && !in_array($dec, ['rejected', 'offer_declined', 'onboarded'], true)) {
+        $out .= ' <span class="badge" style="background:#eaf2ff!important;color:#1d4ed8!important" title="Reopened on ' . e(date('d M Y', strtotime((string)$row['reopened_at']))) . '">Reopened</span>';
+    }
+    $hist = trim((string)($row['reopen_history'] ?? ''));
+    if ($hist !== '') {
+        $out .= '<div class="muted small" style="margin-top:4px">History: ' . e($hist) . '</div>';
+    }
+    return $out;
+}
+
+/** REC-17: on the report page (staff), why the candidate was closed, with the Account Manager's reason. */
+function fixf_report_closed_note(array $row): string {
+    $dec = strtolower(trim((string)($row['onboarding_decision'] ?? '')));
+    $out = '';
+    if (in_array($dec, ['rejected', 'offer_declined'], true)) {
+        $why = trim((string)($row['closed_reason'] ?? ''));
+        $notes = trim((string)($row['onboarding_notes'] ?? ''));
+        if ($dec === 'rejected' && $notes !== '' && str_starts_with($why, 'Rejected by Account Manager')) {
+            $why = 'Rejected by Account Manager: ' . $notes;
+        }
+        $when = !empty($row['closed_at']) ? ' (' . date('d M Y', strtotime((string)$row['closed_at'])) . ')' : '';
+        $out .= '<p style="margin:0 0 10px"><span class="badge" style="background:#fee4e2!important;color:#b91c1c!important">' . ($dec === 'offer_declined' ? 'Offer Declined' : 'Rejected') . '</span> <span class="small">' . e(($why !== '' ? $why : 'Closed') . $when) . '</span></p>';
+    }
+    $hist = fixf_reopen_note($row);
+    if ($hist !== '') {
+        $out .= '<div style="margin:0 0 10px">' . $hist . '</div>';
+    }
+    return $out;
+}
+
+/** AM-10: "Not assigned" badge with an Assign action (opens the assign modal from render_fixf_assign_modal()). */
+function fixf_unassigned_cell(int $srcId, string $title): string {
+    return '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><span class="hz-badge hz-badge--hold">Not assigned</span><button type="button" class="secondary btn-sm" onclick="hzfOpenAssign(' . $srcId . ', ' . e(json_encode($title)) . ')">Assign</button></div>';
+}
+
+/** AM-10: one modal that assigns a single job role to Recruiters / HR (posts the existing assign-job action). */
+function render_fixf_assign_modal(array $teamMembers): void {
+    static $done = false;
+    if ($done) {
+        return;
+    }
+    $done = true;
+    $opts = '';
+    foreach ($teamMembers as $tm) {
+        $tmId = (int)($tm['id'] ?? 0);
+        $tmName = trim((string)($tm['full_name'] ?? '')) ?: 'Team Member #' . $tmId;
+        $opts .= '<label style="display:flex;align-items:center;gap:8px;padding:6px 8px;border:1px solid #e2e8f0;border-radius:8px;margin:0 0 6px;cursor:pointer"><input type="checkbox" class="hzf-assign-cb" name="assignee_ids[]" value="' . $tmId . '" style="width:auto;margin:0"><span style="flex:1"><strong>' . e($tmName) . '</strong></span><span class="badge">' . e(role_display_label((string)($tm['role'] ?? 'recruiter'))) . '</span></label>';
+    }
+    echo '<div id="hzfAssignModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="hzfAssignTitle"><div class="modal-dialog" style="width:min(520px,100%)"><form method="post" id="hzfAssignForm" style="margin:0"><input type="hidden" name="_csrf" value="' . e(csrf_token()) . '"><input type="hidden" name="_action" value="assign-job"><input type="hidden" name="source_material_ids[]" id="hzfAssignSrc" value="0">'
+        . '<div class="modal-header"><h3 id="hzfAssignTitle" style="margin:0;font-weight:700;color:#252238">Assign job role</h3><button type="button" class="modal-close" onclick="hzfCloseAssign()" aria-label="Close">&times;</button></div>'
+        . '<div class="modal-body"><p id="hzfAssignText" style="margin:0 0 10px"></p>' . ($opts !== '' ? '<div style="max-height:260px;overflow-y:auto">' . $opts . '</div>' : '<p class="muted">No active Recruiter or HR accounts found to assign.</p>') . '<label style="margin-top:8px;display:block">Assignment instructions (optional)<input name="notes" maxlength="500"></label><div class="field-error" id="hzfAssignErr"></div></div>'
+        . '<div class="modal-footer"><button type="button" class="secondary btn-sm" onclick="hzfCloseAssign()">Cancel</button><button type="submit" class="btn btn-sm"' . ($opts === '' ? ' disabled' : '') . '>Assign</button></div></form></div></div>';
+    echo '<script>function hzfCloseAssign(){document.getElementById("hzfAssignModal").classList.remove("open");}function hzfOpenAssign(id,title){document.getElementById("hzfAssignSrc").value=String(id);document.getElementById("hzfAssignText").textContent="Assign “"+title+"” to:";document.getElementById("hzfAssignErr").textContent="";document.querySelectorAll(".hzf-assign-cb").forEach(function(c){c.checked=false;});document.getElementById("hzfAssignModal").classList.add("open");}document.getElementById("hzfAssignForm").addEventListener("submit",function(e){if(!document.querySelector(".hzf-assign-cb:checked")){e.preventDefault();document.getElementById("hzfAssignErr").textContent="Select at least one Recruiter or HR user.";}});</script>';
+}
+
+/**
+ * AM-05 / AM-11 / CONC-09: confirmation modal for Reject, Mark Onboarded, Close role and Reopen job (with the reason
+ * field the server requires), and submit buttons that disable after the first click.
+ */
+function render_fixf_confirm_kit(): void {
+    static $done = false;
+    if ($done) {
+        return;
+    }
+    $done = true;
+    echo '<div id="hzfConfirmModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="hzfConfirmTitle"><div class="modal-dialog" style="width:min(500px,100%)"><div class="modal-header"><h3 id="hzfConfirmTitle" style="margin:0;font-weight:700;color:#252238">Confirm</h3><button type="button" class="modal-close" onclick="hzfConfirmClose()" aria-label="Close">&times;</button></div>'
+        . '<div class="modal-body"><p id="hzfConfirmText" style="margin:0 0 10px"></p><label id="hzfConfirmReasonWrap" for="hzfConfirmReason" style="display:none">Reason <span style="color:#b91c1c">*</span> <span class="muted small">(at least 5 characters, saved in the history)</span></label><textarea id="hzfConfirmReason" rows="3" maxlength="500" class="hz-input" style="width:100%;display:none"></textarea><div class="field-error" id="hzfConfirmError"></div></div>'
+        . '<div class="modal-footer"><button type="button" class="secondary btn-sm" onclick="hzfConfirmClose()">Cancel</button><button type="button" class="btn btn-sm" id="hzfConfirmOk">Confirm</button></div></div></div>';
+    echo <<<'JS'
+<script>
+(function(){
+  var pending = null;
+  function $(id){ return document.getElementById(id); }
+  function rowInfo(form){
+    var tr = form.closest('tr'); if (!tr) return {name: '', job: ''};
+    var tds = tr.querySelectorAll('td'), s = tr.querySelector('strong');
+    return {name: s ? s.textContent.trim() : '', job: tds.length > 1 ? tds[1].textContent.trim() : ''};
+  }
+  function hidden(f, name, val){ var h = f.querySelector('input[type="hidden"][name="' + name + '"]'); if (!h) { h = document.createElement('input'); h.type = 'hidden'; h.name = name; f.appendChild(h); } h.value = val; }
+  function lockButtons(f){ var bs = f.querySelectorAll('button[type="submit"],button:not([type]),input[type="submit"]'); bs.forEach(function(b){ b.disabled = true; }); setTimeout(function(){ bs.forEach(function(b){ b.disabled = false; }); }, 8000); }
+  window.hzfConfirmClose = function(){ $('hzfConfirmModal').classList.remove('open'); pending = null; };
+  function ask(form, o){
+    pending = {form: form, o: o};
+    $('hzfConfirmTitle').textContent = o.title;
+    $('hzfConfirmText').textContent = o.text;
+    $('hzfConfirmReasonWrap').style.display = o.reason ? '' : 'none';
+    $('hzfConfirmReason').style.display = o.reason ? '' : 'none';
+    $('hzfConfirmReason').value = '';
+    $('hzfConfirmError').textContent = '';
+    $('hzfConfirmOk').textContent = o.ok || 'Confirm';
+    $('hzfConfirmModal').classList.add('open');
+    if (o.reason) setTimeout(function(){ $('hzfConfirmReason').focus(); }, 50);
+  }
+  $('hzfConfirmOk').addEventListener('click', function(){
+    if (!pending) return;
+    var f = pending.form, o = pending.o, r = $('hzfConfirmReason').value.trim();
+    if (o.reason && r.length < 5) { $('hzfConfirmError').textContent = 'Enter a reason (at least 5 characters).'; return; }
+    if (o.reason) hidden(f, o.reason, r);
+    if (o.decision) hidden(f, 'decision', o.decision);
+    f.setAttribute('data-hzf-ok', '1');
+    hzfConfirmClose();
+    lockButtons(f);
+    f.submit();
+  });
+  document.addEventListener('keydown', function(e){ if (e.key === 'Escape' && pending) hzfConfirmClose(); });
+  document.addEventListener('submit', function(e){
+    var f = e.target;
+    if (!f || f.tagName !== 'FORM' || f.getAttribute('data-hzf-ok') === '1') return;
+    var a = f.querySelector('input[name="_action"]'); if (!a) return;
+    var act = a.value, v = e.submitter ? (e.submitter.value || '') : '', ri = rowInfo(f), o = null;
+    if (act === 'am-onboarding-decision' && v === 'reject') {
+      o = {title: 'Reject candidate', text: 'Reject ' + (ri.name || 'this candidate') + (ri.job ? ' for ' + ri.job : '') + '? The candidate is closed and the recruiter is told your reason. Only an Admin or Recruiter can reopen.', reason: 'onboarding_notes', decision: 'reject', ok: 'Reject'};
+    } else if (act === 'am-onboarding-decision' && v === 'onboard') {
+      o = {title: 'Mark Onboarded', text: 'Mark ' + (ri.name || 'this candidate') + ' as Onboarded' + (ri.job ? ' for ' + ri.job : '') + '? The team is notified and the position counts as filled.', decision: 'onboard', ok: 'Mark Onboarded'};
+    } else if (act === 'toggle-jd-status') {
+      var js = f.querySelector('input[name="job_status"]'), nx = js ? js.value : '';
+      if (nx === 'Open') o = {title: 'Reopen job', text: 'Reopen the job role ' + (ri.name || '') + '? It goes back to Open so the team can work on it again.', reason: 'status_reason', ok: 'Reopen job'};
+      else if (nx === 'Closed') o = {title: 'Close role', text: 'Close the job role ' + (ri.name || '') + '? Recruiters stop working on it until it is reopened.', reason: 'status_reason', ok: 'Close role'};
+    }
+    if (o) { e.preventDefault(); e.stopImmediatePropagation(); ask(f, o); }
+  }, true);
+  // CONC-09: a second click while the first submit is on its way does nothing.
+  document.addEventListener('submit', function(e){
+    var f = e.target;
+    if (e.defaultPrevented || !f || f.tagName !== 'FORM' || (f.getAttribute('target') || '') === '_blank') return;
+    setTimeout(function(){ lockButtons(f); }, 0);
+  });
+})();
+</script>
+JS;
+}
+function ensure_fix_g_schema(PDO $db): void {}
+/**
+ * Group G (candidate experience), no schema changes.
+ * CAND-10/CAND-11: the neutral stage a candidate sees for a job. Never shows internal labels or scores.
+ * Stages: Application received, Assessment pending, Assessment submitted, Under review, Interview scheduled, Not progressing, Offer, Hired.
+ */
+function candidate_stage_label(array $c): string {
+    $dec = strtolower(trim((string)($c['onboarding_decision'] ?? '')));
+    $scr = strtolower(trim((string)($c['screening_status'] ?? '')));
+    $ass = strtolower(trim((string)($c['assessment_status'] ?? '')));
+    $offer = strtolower(trim((string)($c['offer_status'] ?? '')));
+    if (!empty($c['is_onboarded']) || $dec === 'onboarded') return 'Hired';
+    if (in_array($dec, ['rejected', 'offer_declined'], true) || in_array($scr, ['rejected', 'offer declined', 'disqualified'], true) || $ass === 'failed' || $offer === 'offer declined') return 'Not progressing';
+    if ($offer !== '') return 'Offer';
+    if (!empty($c['next_interview'])) return 'Interview scheduled';
+    if (!empty($c['report_id']) || strtolower((string)($c['invitation_status'] ?? '')) === 'submitted') {
+        return (!empty($c['is_selected']) || $dec === 'on_hold' || !empty($c['has_interviews'])) ? 'Under review' : 'Assessment submitted';
+    }
+    if (!empty($c['invitation_id'])) return 'Assessment pending';
+    if ($scr !== '' && $scr !== 'pending') return 'Under review';
+    return 'Application received';
+}
+
+function candidate_stage_badge(string $stage): string {
+    $sty = match ($stage) {
+        'Hired', 'Offer' => 'background:#ecfdf5!important;color:#065f46!important',
+        'Interview scheduled', 'Assessment pending' => 'background:#eaf2ff!important;color:#1d4ed8!important',
+        'Not progressing' => 'background:#f1f5f9!important;color:#475569!important',
+        default => 'background:#f0eafe!important;color:#473582!important',
+    };
+    return '<span class="badge" style="' . $sty . '">' . e($stage) . '</span>';
+}
+
+/**
+ * CAND-11: one row per job the candidate is linked to (invitation by user id / email, or a resume with their email).
+ * Returns job title, first applied/invited date, neutral stage, next scheduled interview, and the open assessment token.
+ * No scores, notes, recruiter names or reasons.
+ */
+function candidate_applications(PDO $db, array $user): array {
+    $uid = (int)($user['id'] ?? 0);
+    $email = strtolower(trim((string)($user['email'] ?? '')));
+    if ($email === '') $email = '-';
+    $apps = [];
+    $inv = $db->prepare("SELECT i.id AS invitation_id, i.status AS invitation_status, i.created_at AS invited_at, i.started_at, i.invitation_token, i.evaluation_report_id AS report_id, a.source_material_id AS source_id, j.role_or_topic, r.is_selected, r.is_onboarded, r.onboarding_decision, r.offer_status, cr.screening_status, cr.assessment_status, cr.created_at AS applied_at
+        FROM assessment_invitations i JOIN assessment_generations a ON a.id=i.assessment_generation_id JOIN jd_uploads j ON j.id=a.source_material_id
+        LEFT JOIN candidate_evaluation_reports r ON r.id=i.evaluation_report_id LEFT JOIN candidate_resumes cr ON cr.id=i.candidate_resume_id
+        WHERE i.candidate_user_id=? OR LOWER(i.candidate_email)=? ORDER BY i.id DESC");
+    $inv->execute([$uid, $email]);
+    foreach ($inv->fetchAll() as $r) {
+        $sid = (int)$r['source_id'];
+        $d = (string)($r['applied_at'] ?: $r['invited_at']);
+        if ((string)$r['invited_at'] !== '' && (string)$r['invited_at'] < $d) $d = (string)$r['invited_at'];
+        if (isset($apps[$sid])) {
+            if ($d !== '' && $d < $apps[$sid]['date']) $apps[$sid]['date'] = $d;
+            continue;
+        }
+        $r['date'] = $d;
+        $apps[$sid] = $r;
+    }
+    $res = $db->prepare('SELECT cr.source_material_id AS source_id, cr.created_at, cr.screening_status, cr.assessment_status, j.role_or_topic FROM candidate_resumes cr JOIN jd_uploads j ON j.id=cr.source_material_id WHERE LOWER(cr.candidate_email)=? AND COALESCE(cr.is_deleted_from_match,0)=0 ORDER BY cr.id DESC');
+    $res->execute([$email]);
+    foreach ($res->fetchAll() as $r) {
+        $sid = (int)$r['source_id'];
+        $d = (string)$r['created_at'];
+        if (isset($apps[$sid])) {
+            if ($d !== '' && $d < $apps[$sid]['date']) $apps[$sid]['date'] = $d;
+            continue;
+        }
+        $apps[$sid] = ['source_id' => $sid, 'role_or_topic' => $r['role_or_topic'], 'screening_status' => $r['screening_status'], 'assessment_status' => $r['assessment_status'], 'date' => $d];
+    }
+    $iv = load_report_interviews($db, array_column($apps, 'report_id'));
+    $now = time();
+    foreach ($apps as $sid => $a) {
+        $levels = $iv[(int)($a['report_id'] ?? 0)] ?? [];
+        $next = null;
+        foreach ($levels as $l) {
+            if (!in_array($l['status'], ['Scheduled', 'Rescheduled'], true) || $l['date'] === '') continue;
+            $ts = strtotime($l['date'] . ' ' . ($l['time'] !== '' ? $l['time'] : '23:59'));
+            if ($ts && $ts >= $now && ($next === null || $ts < $next['ts'])) $next = ['ts' => $ts, 'time' => $l['time'], 'mode' => $l['mode']];
+        }
+        $apps[$sid]['has_interviews'] = (bool)$levels;
+        $apps[$sid]['next_interview'] = $next;
+        $apps[$sid]['stage'] = candidate_stage_label($apps[$sid]);
+    }
+    return array_values($apps);
+}
+
+/** CAND-14: candidate tables become stacked cards on small screens (rows need data-label on each cell). */
+function candidate_cards_css(): string {
+    return '<style>.hz-cand-cards td.hz-cc-action .btn{white-space:nowrap}@media (max-width:640px){table.hz-cand-cards,.hz-cand-cards tbody{display:block;width:100%;min-width:0!important}.hz-cand-cards tr{display:block;border:1px solid #e7e3f3;border-radius:14px;padding:10px 14px;margin:0 0 12px;background:#fff}.hz-cand-cards tr.hz-cc-head{display:none}.hz-cand-cards td{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:6px 0!important;border:0!important;text-align:right;white-space:normal;word-break:break-word}.hz-cand-cards td::before{content:attr(data-label);font-weight:600;color:#6f6b7d;text-align:left;flex:0 0 auto}.hz-cand-cards td.hz-cc-title{display:block;text-align:left;font-size:15px}.hz-cand-cards td.hz-cc-title::before,.hz-cand-cards td.hz-cc-action::before{content:none}.hz-cand-cards td.hz-cc-action{display:block}.hz-cand-cards td.hz-cc-action .btn{display:flex;width:100%;justify-content:center;box-sizing:border-box}}</style>';
+}
+
+/** CAND-12: what a candidate sees while nothing is linked to the account yet. */
+function render_candidate_welcome(bool $verified): string {
+    return '<div class="panel" role="status" style="border-left:4px solid #7659d9"><h3 style="margin:0 0 6px">Welcome to Hirenza</h3><p class="muted" style="margin:0 0 10px;line-height:1.6">Your candidate account is ready. This is what happens next:</p><ol style="margin:0;padding-left:20px;line-height:1.8">'
+        . '<li>' . ($verified ? 'Your email address is verified.' : '<strong>Verify your email address</strong> with the link we emailed you (see below).') . '</li>'
+        . '<li>When a recruiter invites you, you get an email with an assessment link, and the assessment also appears under <a href="' . e(route_url('candidate-assessments')) . '">My Assessments</a>.</li>'
+        . '<li>After you submit an assessment, you can follow each job here under <strong>My applications</strong>: assessment, review, interviews and offer.</li></ol>'
+        . '<p class="muted small" style="margin:10px 0 0">There is nothing you need to do until you receive an invitation.</p></div>';
+}
+
+/** REC-15: summary header of the full evaluation report (staff): candidate, job (title, client, ref), total score, status. */
+function render_report_summary_header(PDO $db, array $row): string {
+    $st = $db->prepare('SELECT j.role_or_topic, j.client_name, j.job_ref_code FROM assessment_generations a JOIN jd_uploads j ON j.id=a.source_material_id WHERE a.id=? LIMIT 1');
+    $st->execute([(int)($row['assessment_generation_id'] ?? 0)]);
+    $job = $st->fetch() ?: [];
+    $max = (float)($row['max_score'] ?? 0);
+    $tot = (float)($row['total_score'] ?? 0);
+    $fmt = static fn(float $v): string => rtrim(rtrim(number_format($v, 2, '.', ''), '0'), '.');
+    $pct = $max > 0 ? $fmt(round($tot / $max * 100, 1)) . '%' : '--';
+    $client = trim((string)($job['client_name'] ?? '')) ?: jd_default_client_name();
+    $ref = trim((string)($job['job_ref_code'] ?? ''));
+    return '<div class="hz-rep-head" style="display:flex;flex-wrap:wrap;gap:12px 24px;align-items:flex-start;justify-content:space-between;margin:0 0 18px;padding:14px 16px;border:1px solid #eeeaf8;border-radius:14px;background:#faf8ff">'
+        . '<div style="min-width:0"><div class="muted small">Candidate</div><h2 style="margin:2px 0 6px;font-size:20px">' . e(trim((string)($row['candidate_name'] ?? '')) ?: 'Candidate') . '</h2>'
+        . '<div class="small" style="line-height:1.6"><strong>Job:</strong> ' . e(trim((string)($job['role_or_topic'] ?? '')) ?: '—') . ' &middot; <strong>Client:</strong> ' . e($client) . ' &middot; <strong>Ref:</strong> ' . e($ref !== '' ? $ref : '—') . '</div></div>'
+        . '<div style="text-align:right"><div class="muted small">Total score</div><div style="font-size:24px;font-weight:700;color:#473582;line-height:1.3">' . e($fmt($tot)) . ' / ' . e($fmt($max)) . ' <span style="font-size:16px">(' . e($pct) . ')</span></div><div style="margin-top:4px">' . report_pipeline_status_badge($row) . '</div></div></div>';
+}
+function ensure_fix_h_schema(PDO $db): void {
+    $version = '2026_12_fix_h_v1';
+    $chk = $db->prepare('SELECT 1 FROM schema_migrations WHERE version=?');
+    $chk->execute([$version]);
+    if ($chk->fetchColumn()) {
+        return;
+    }
+    try {
+        // REC-16 / ADM-05: notifications about a job (no candidate) keep the job id so they can name and link it.
+        if (!db_has_column($db, 'recruiter_notifications', 'source_material_id')) {
+            $db->exec('ALTER TABLE recruiter_notifications ADD COLUMN source_material_id INT NULL AFTER report_id');
+        }
+        if (!db_has_index($db, 'recruiter_notifications', 'idx_notif_source')) {
+            $db->exec('ALTER TABLE recruiter_notifications ADD INDEX idx_notif_source (source_material_id)');
+        }
+        // BA-G2: interview modes become a master list (same three values as before, so nothing changes for users).
+        $cnt = $db->prepare('SELECT COUNT(*) FROM jd_parameters_data WHERE category=?');
+        $cnt->execute(['interview_mode']);
+        if ((int)$cnt->fetchColumn() === 0) {
+            $ins = $db->prepare('INSERT IGNORE INTO jd_parameters_data (category, label, value, sort_order, is_active) VALUES (?,?,?,?,1)');
+            foreach (['Video call', 'Phone', 'In person'] as $i => $v) $ins->execute(['interview_mode', $v, $v, $i + 1]);
+        }
+        $db->prepare('INSERT IGNORE INTO schema_migrations (version) VALUES (?)')->execute([$version]);
+    } catch (Throwable $e) {
+        error_log('Hirenza fix H migration failed: ' . $e->getMessage());
+    }
+}
+
+/* ---------- Group H shared helpers: count definitions, threshold wording, notifications, audit log, master lists ---------- */
+
+/** REC-06: a Job Match score qualifies only when it is ABOVE this percentage. */
+const MATCH_PASS_PCT = 50.0;
+
+function match_score_passes(?float $score): bool {
+    return $score !== null && $score > MATCH_PASS_PCT;
+}
+
+/** REC-06: the one sentence used wherever the shortlist threshold is explained. */
+function match_threshold_rule_text(): string {
+    return "Candidates scoring 50% or below can't be shortlisted.";
+}
+
+/** REC-06: short labels for the two sides of the threshold. */
+function match_threshold_label(bool $qualified): string {
+    return $qualified ? 'Qualified (above 50%)' : 'Auto-rejected (50% or below)';
+}
+
+/** REC-06: a resume row counts as qualified unless it was rejected in screening or scored 50% or below (no score yet = still qualified). */
+function resume_is_qualified(array $r): bool {
+    if (strtolower(trim((string)($r['screening_status'] ?? ''))) === 'rejected') return false;
+    return ($r['match_score'] ?? null) === null || match_score_passes((float)$r['match_score']);
+}
+
+/** REC-07: one definition of a "submitted" resume: saved for the job and not removed from Job Match (duplicates are refused at upload, REC-04). */
+function resume_submitted_sql(string $a = 'r'): string {
+    return "COALESCE({$a}.is_deleted_from_match,0)=0";
+}
+
+function resume_counts_as_submitted(array $r): bool {
+    return empty($r['is_deleted_from_match']);
+}
+
+/**
+ * REC-07 / HR-02: counts for the Recruiter / HR dashboard. Scope: resumes the user uploaded plus every resume on jobs
+ * assigned to the user (the same scope as the submissions list). "mine" = uploaded by the user; "team" = everyone.
+ */
+function recruiter_dashboard_counts(PDO $db, int $uid): array {
+    $out = ['mine' => 0, 'team' => 0, 'qualified' => 0, 'rejected' => 0, 'completed' => 0, 'per_job' => [], 'mine_per_job' => []];
+    $st = $db->prepare('SELECT r.source_material_id, r.uploaded_by_user_id, r.screening_status, r.assessment_status, m.match_score FROM candidate_resumes r JOIN jd_uploads j ON j.id=r.source_material_id LEFT JOIN job_match_results m ON m.id=(SELECT MAX(id) FROM job_match_results WHERE candidate_resume_id=r.id) WHERE (r.uploaded_by_user_id=? OR j.id IN (SELECT source_material_id FROM jd_assignments WHERE assigned_to_user_id=?)) AND ' . resume_submitted_sql('r'));
+    $st->execute([$uid, $uid]);
+    foreach ($st->fetchAll() as $r) {
+        $sid = (int)$r['source_material_id'];
+        $out['team']++;
+        $out['per_job'][$sid] = ($out['per_job'][$sid] ?? 0) + 1;
+        if ((int)$r['uploaded_by_user_id'] === $uid) {
+            $out['mine']++;
+            $out['mine_per_job'][$sid] = ($out['mine_per_job'][$sid] ?? 0) + 1;
+        }
+        if (resume_is_qualified($r)) $out['qualified']++; else $out['rejected']++;
+        if (in_array((string)($r['assessment_status'] ?? ''), ['Completed', 'Passed'], true)) $out['completed']++;
+    }
+    return $out;
+}
+
+/**
+ * AM-08 / AM-09: one set of pipeline count definitions over candidate_evaluation_reports (alias $r), used by the
+ * executive screens and the dashboards. Every evaluation report is one submitted assessment.
+ */
+function pipeline_count_sql(string $key, string $r = 'r'): string {
+    return match ($key) {
+        'onboarded' => "(COALESCE({$r}.is_onboarded,0)=1 OR LOWER(COALESCE({$r}.onboarding_decision,''))='onboarded')",
+        'selected' => "COALESCE({$r}.is_selected,0)=1",
+        'awaiting_decision' => "(COALESCE({$r}.is_selected,0)=1 AND COALESCE({$r}.is_onboarded,0)=0 AND LOWER(COALESCE({$r}.onboarding_decision,'')) IN ('','pending'))",
+        'on_hold' => "LOWER(COALESCE({$r}.onboarding_decision,''))='on_hold'",
+        'closed' => "LOWER(COALESCE({$r}.onboarding_decision,'')) IN ('rejected','offer_declined')",
+        default => '1=1',
+    };
+}
+
+/** AM-09: tooltip text that defines each count, shown on the KPI cards. */
+function pipeline_count_tip(string $key): string {
+    return match ($key) {
+        'submitted' => 'Assessments submitted: one per candidate evaluation report (assessment completed or submitted on behalf).',
+        'uploads' => 'Resume uploads: candidate resumes saved for a job and not removed from Job Match.',
+        'selected' => 'Selected: candidates a Recruiter/HR marked Selected, whatever happened afterwards (onboarded, on hold, rejected, offer declined).',
+        'awaiting_decision' => 'Awaiting your decision: Selected candidates with no decision yet (not onboarded, not on hold, not rejected, no offer declined).',
+        'onboarded' => 'Onboarded: candidates marked Onboarded by the Account Manager.',
+        default => '',
+    };
+}
+
+/** AM-08: true when a report row is Selected and still waits for the Account Manager's decision. */
+function report_awaiting_am_decision(array $r): bool {
+    return !empty($r['is_selected']) && empty($r['is_onboarded']) && in_array(strtolower(trim((string)($r['onboarding_decision'] ?? ''))), ['', 'pending'], true);
+}
+
+/** AM-08: the dashboard KPI uses the same scope as the AM's Evaluation Reports list, so both show the same number. */
+function am_awaiting_decision_count(PDO $db, int $uid): int {
+    $st = $db->prepare('SELECT COUNT(DISTINCT r.id) FROM candidate_evaluation_reports r JOIN assessment_generations a ON a.id=r.assessment_generation_id JOIN jd_uploads j ON j.id=a.source_material_id LEFT JOIN assessment_invitations i ON i.evaluation_report_id=r.id LEFT JOIN candidate_resumes cr ON cr.id=i.candidate_resume_id LEFT JOIN jd_assignments ja ON ja.source_material_id=j.id WHERE (j.user_id=? OR i.invited_by_user_id=? OR cr.uploaded_by_user_id=? OR ja.assigned_to_user_id=?) AND ' . pipeline_count_sql('awaiting_decision'));
+    $st->execute([$uid, $uid, $uid, $uid]);
+    return (int)$st->fetchColumn();
+}
+
+/** REC-05: the full score calculation (base skills formula, LinkedIn adjustment with its reason, final score). */
+function match_score_formula_text(int $matchCnt, int $jdCnt, ?float $base, ?float $final, float $penalty, string $penaltyReason = ''): string {
+    $baseTxt = $jdCnt > 0
+        ? 'Base score = round((' . $matchCnt . ' / ' . $jdCnt . ') × 100, 1) = ' . (string)$base . '%'
+        : ($base !== null ? 'Base score = ' . (string)$base . '%' : '--');
+    if ($final === null) return $baseTxt;
+    $why = trim(preg_replace('/^-?\s*\d+(\.\d+)?%\s*(score reduction)?:?\s*/i', '', $penaltyReason));
+    $adj = $penalty > 0
+        ? 'LinkedIn adjustment = −' . (string)$penalty . '%' . ($why !== '' ? ' (' . rtrim($why, '.') . ')' : '')
+        : 'LinkedIn adjustment = 0%';
+    $txt = $baseTxt . '; ' . $adj . '; Final score = ' . (string)$final . '%.';
+    if ($penalty > 0) $txt .= ' Attach the LinkedIn profile PDF to remove the −' . (string)$penalty . '%.';
+    return $txt;
+}
+
+/** ADM-05: one in-app notification per active Admin (never the person who did it) for one event. */
+function notify_admins(PDO $db, string $type, string $title, string $message, ?int $reportId = null, ?int $sourceId = null, string $candidate = '', string $job = ''): int {
+    try {
+        $actorId = (int)(current_user()['id'] ?? 0);
+        $ids = $db->prepare("SELECT id FROM users WHERE role='admin' AND is_active=1 AND id<>?");
+        $ids->execute([$actorId]);
+        $ins = $db->prepare('INSERT INTO recruiter_notifications (user_id, report_id, source_material_id, type, title, message, candidate_name, job_title, is_read, created_at) VALUES (?,?,?,?,?,?,?,?,0,NOW())');
+        $n = 0;
+        foreach ($ids->fetchAll(PDO::FETCH_COLUMN) as $aid) {
+            $ins->execute([(int)$aid, $reportId ?: null, $sourceId ?: null, substr($type, 0, 100), function_exists('mb_substr') ? mb_substr($title, 0, 250, 'UTF-8') : substr($title, 0, 250), $message, $candidate !== '' ? $candidate : null, $job !== '' ? $job : null]);
+            $n++;
+        }
+        return $n;
+    } catch (Throwable $e) {
+        error_log('Hirenza admin notification failed: ' . $e->getMessage());
+        return 0;
+    }
+}
+
+/** ADM-05: Admin copy of a candidate event that notify_report_team() sends to the team. */
+function notify_admins_for_report(PDO $db, int $reportId, string $type, string $title, string $message): void {
+    try {
+        $st = $db->prepare('SELECT r.candidate_name, a.source_material_id, j.role_or_topic FROM candidate_evaluation_reports r JOIN assessment_generations a ON a.id=r.assessment_generation_id JOIN jd_uploads j ON j.id=a.source_material_id WHERE r.id=?');
+        $st->execute([$reportId]);
+        $row = $st->fetch() ?: [];
+        notify_admins($db, $type, $title, $message, $reportId, (int)($row['source_material_id'] ?? 0) ?: null, trim((string)($row['candidate_name'] ?? '')), trim((string)($row['role_or_topic'] ?? '')));
+    } catch (Throwable $e) {
+        error_log('Hirenza admin notification failed: ' . $e->getMessage());
+    }
+}
+
+/** ADM-05: a job became Filled, or went back to Open from Closed / Filled. At most one notification per job and change per request. */
+function notify_admins_job_status(PDO $db, int $sourceId, string $old, string $new, string $how = ''): void {
+    static $done = [];
+    $new = ucfirst(strtolower(trim($new)));
+    $old = ucfirst(strtolower(trim($old)));
+    $isFilled = $new === 'Filled' && $old !== 'Filled';
+    $isReopen = $new === 'Open' && in_array($old, ['Closed', 'Filled'], true);
+    if ($sourceId <= 0 || (!$isFilled && !$isReopen) || isset($done[$sourceId . ':' . $new])) return;
+    $done[$sourceId . ':' . $new] = true;
+    try {
+        $st = $db->prepare('SELECT role_or_topic, job_ref_code, client_name FROM jd_uploads WHERE id=?');
+        $st->execute([$sourceId]);
+        $j = $st->fetch() ?: [];
+        $title = trim((string)($j['role_or_topic'] ?? '')) ?: 'Job Role';
+        $ref = trim((string)($j['job_ref_code'] ?? '')) ?: format_job_ref_code($title, $sourceId);
+        $who = trim((string)(current_user()['full_name'] ?? '')) ?: 'The system';
+        $label = $title . ' (' . $ref . ')' . (trim((string)($j['client_name'] ?? '')) !== '' ? ' for ' . trim((string)$j['client_name']) : '');
+        if ($isFilled) {
+            notify_admins($db, 'job_filled', 'Job filled: ' . $title, $label . ' is now Filled' . ($how !== '' ? ' (' . $how . ')' : '') . '. Changed by ' . $who . '.', null, $sourceId, '', $title);
+        } else {
+            notify_admins($db, 'job_reopened', 'Job reopened: ' . $title, $label . ' went back to Open from ' . $old . ($how !== '' ? ' (' . $how . ')' : '') . '. Changed by ' . $who . '.', null, $sourceId, '', $title);
+        }
+    } catch (Throwable $e) {
+        error_log('Hirenza admin notification failed: ' . $e->getMessage());
+    }
+}
+
+/** REC-16: candidate, job (title + ref) and the target to open for one notification row. */
+function notification_context(PDO $db, array $n): array {
+    $c = ['candidate' => trim((string)($n['candidate_name'] ?? '')), 'job' => '', 'ref' => '', 'client' => '', 'source_id' => (int)($n['source_material_id'] ?? 0), 'report_id' => (int)($n['report_id'] ?? 0), 'invitation_id' => (int)($n['invitation_id'] ?? 0)];
+    try {
+        if ($c['report_id'] > 0) {
+            $st = $db->prepare('SELECT r.candidate_name, a.source_material_id FROM candidate_evaluation_reports r JOIN assessment_generations a ON a.id=r.assessment_generation_id WHERE r.id=?');
+            $st->execute([$c['report_id']]);
+        } elseif ($c['invitation_id'] > 0) {
+            $st = $db->prepare('SELECT i.candidate_name, a.source_material_id FROM assessment_invitations i JOIN assessment_generations a ON a.id=i.assessment_generation_id WHERE i.id=?');
+            $st->execute([$c['invitation_id']]);
+        } else {
+            $st = null;
+        }
+        if ($st && ($row = $st->fetch())) {
+            if ($c['candidate'] === '') $c['candidate'] = trim((string)$row['candidate_name']);
+            $c['source_id'] = (int)$row['source_material_id'] ?: $c['source_id'];
+        }
+        $jobTitleCol = trim((string)($n['job_title'] ?? ''));
+        if ($c['source_id'] === 0 && $jobTitleCol !== '') {
+            // Older job-only notifications (assignments, deadlines) stored just the title: find that job among the user's own.
+            $st = $db->prepare('SELECT j.id FROM jd_uploads j LEFT JOIN jd_assignments ja ON ja.source_material_id=j.id AND ja.assigned_to_user_id=? WHERE j.role_or_topic=? AND (ja.id IS NOT NULL OR j.user_id=?) ORDER BY j.id DESC LIMIT 1');
+            $st->execute([(int)$n['user_id'], $jobTitleCol, (int)$n['user_id']]);
+            $c['source_id'] = (int)$st->fetchColumn();
+        }
+        if ($c['source_id'] > 0) {
+            $st = $db->prepare('SELECT role_or_topic, job_ref_code, client_name FROM jd_uploads WHERE id=?');
+            $st->execute([$c['source_id']]);
+            if ($j = $st->fetch()) {
+                $c['job'] = trim((string)$j['role_or_topic']) ?: 'Job Role';
+                $c['ref'] = trim((string)($j['job_ref_code'] ?? '')) ?: format_job_ref_code($c['job'], $c['source_id']);
+                $c['client'] = trim((string)($j['client_name'] ?? ''));
+            }
+        }
+        if ($c['job'] === '') $c['job'] = $jobTitleCol;
+    } catch (Throwable $e) {
+        error_log('Hirenza notification context failed: ' . $e->getMessage());
+    }
+    if (preg_match('/^\d+ Candidates?$/i', $c['candidate'])) $c['candidate'] = '';
+    return $c;
+}
+
+/** REC-16: "Candidate: X · Job: Title (REF)" line plus an Open job button when the notification has no report to open. */
+function render_notification_context(PDO $db, array $n): string {
+    $c = notification_context($db, $n);
+    $parts = [];
+    if ($c['candidate'] !== '') $parts[] = 'Candidate: <strong>' . e($c['candidate']) . '</strong>';
+    if ($c['job'] !== '') $parts[] = 'Job: <strong>' . e($c['job']) . '</strong>' . ($c['ref'] !== '' ? ' (' . e($c['ref']) . ')' : '') . ($c['client'] !== '' ? ' · ' . e($c['client']) : '');
+    $html = $parts ? '<div class="small hz-notif-ctx" style="margin-top:4px;color:#334155">' . implode(' · ', $parts) . '</div>' : '';
+    if ($c['report_id'] === 0 && $c['source_id'] > 0) {
+        $role = (string)(current_user()['role'] ?? '');
+        $target = in_array($role, ['recruiter', 'hr'], true) ? ($c['invitation_id'] > 0 ? 'assessment' : 'match') : 'source';
+        $html .= '<div style="margin-top:6px">' . render_open_source_btn($c['source_id'], $target, 'Open job', 'secondary btn-sm', false, 'Open ' . ($c['job'] ?: 'job')) . '</div>';
+    }
+    return $html;
+}
+
+/** ADM-09: audit details as "key: value | ..." text with secrets removed (passwords, tokens, OTPs never leave the server). */
+function audit_details_text(?string $json): string {
+    $dj = json_decode((string)$json, true);
+    if (!is_array($dj)) return '';
+    $parts = [];
+    foreach ($dj as $k => $v) {
+        if (preg_match('/pass|token|otp|secret|hash/i', (string)$k)) {
+            $parts[] = $k . ': [removed]';
+            continue;
+        }
+        $parts[] = $k . ': ' . (is_array($v) ? implode(', ', array_map(static fn($kk, $vv) => is_int($kk) ? (string)$vv : "$kk=$vv", array_keys($v), array_map(static fn($x) => is_scalar($x) ? (string)$x : json_encode($x), $v))) : (string)$v);
+    }
+    return implode(' | ', $parts);
+}
+
+/** ADM-09: filters read from the query string (actor, act, entity, from, to, q, p). Invalid values are ignored. */
+function audit_log_filters(array $in): array {
+    $d = static function ($v): string {
+        $v = trim((string)$v);
+        $dt = DateTime::createFromFormat('!Y-m-d', $v);
+        return ($dt && $dt->format('Y-m-d') === $v) ? $v : '';
+    };
+    return [
+        'actor' => max(-1, (int)($in['actor'] ?? 0)),
+        'act' => substr(preg_replace('/[^a-z0-9_]/', '', strtolower((string)($in['act'] ?? ''))), 0, 60),
+        'entity' => substr(preg_replace('/[^a-z0-9_]/', '', strtolower((string)($in['entity'] ?? ''))), 0, 40),
+        'from' => $d($in['from'] ?? ''),
+        'to' => $d($in['to'] ?? ''),
+        'q' => function_exists('mb_substr') ? mb_substr(trim((string)($in['q'] ?? '')), 0, 100, 'UTF-8') : substr(trim((string)($in['q'] ?? '')), 0, 100),
+        'p' => max(1, (int)($in['p'] ?? 1)),
+    ];
+}
+
+/** ADM-09: WHERE clause + params for the filters (audit_log l LEFT JOIN users u). Actor -1 = System entries. */
+function audit_log_where_sql(array $f): array {
+    $w = [];
+    $p = [];
+    if ($f['actor'] > 0) { $w[] = 'l.actor_user_id=?'; $p[] = $f['actor']; }
+    if ($f['actor'] === -1) { $w[] = 'l.actor_user_id IS NULL'; }
+    if ($f['act'] !== '') { $w[] = 'l.action=?'; $p[] = $f['act']; }
+    if ($f['entity'] !== '') { $w[] = 'l.entity_type=?'; $p[] = $f['entity']; }
+    if ($f['from'] !== '') { $w[] = 'l.created_at>=?'; $p[] = $f['from'] . ' 00:00:00'; }
+    if ($f['to'] !== '') { $w[] = 'l.created_at<?'; $p[] = date('Y-m-d', strtotime($f['to'] . ' +1 day')) . ' 00:00:00'; }
+    if ($f['q'] !== '') {
+        $like = '%' . str_replace(['\\', '%', '_'], ['\\\\', '\\%', '\\_'], $f['q']) . '%';
+        $w[] = '(l.action LIKE ? OR l.entity_type LIKE ? OR l.details LIKE ? OR u.full_name LIKE ? OR l.ip_address LIKE ?)';
+        array_push($p, $like, $like, $like, $like, $like);
+    }
+    return [$w ? ' WHERE ' . implode(' AND ', $w) : '', $p];
+}
+
+/**
+ * BA-G2: master lists an Admin can manage on the Master lists page. Each list says where its values are stored on
+ * records ('uses'), so the page can show how often a value is used, refuse deleting used values, and carry a rename
+ * over to the records. Interview statuses and offer outcomes are not listed: the interview workflow depends on their
+ * exact wording. Clients have their own page.
+ */
+function master_list_catalog(): array {
+    $india = "(cr.screening_country IS NULL OR TRIM(cr.screening_country)='' OR LOWER(cr.screening_country)='india')";
+    $us = "LOWER(cr.screening_country) IN ('us','usa','united states','united states of america')";
+    $uk = "LOWER(cr.screening_country) IN ('uk','united kingdom','great britain','england')";
+    $other = "(TRIM(COALESCE(cr.screening_country,''))<>'' AND LOWER(cr.screening_country) NOT IN ('india','us','usa','united states','united states of america','uk','united kingdom','great britain','england'))";
+    $noCountry = "(cr.screening_country IS NULL OR TRIM(cr.screening_country)='')";
+    $ctc = static fn(string $region): array => [['candidate_resumes cr', 'screening_ctc', $region], ['candidate_resumes cr', 'screening_expected_ctc', $region]];
+    $shift = static fn(string $region): array => [['candidate_resumes cr', 'screening_shift_timings', "({$region} OR {$noCountry})"]];
+    return [
+        'priority' => ['label' => 'Job priority', 'group' => 'Job roles', 'max' => 30, 'uses' => [['jd_uploads x', 'priority', '']]],
+        'time_limit' => ['label' => 'Job time limit (SLA)', 'group' => 'Job roles', 'max' => 60, 'days' => true, 'uses' => [['jd_uploads x', 'time_limit', '']]],
+        'job_type' => ['label' => 'Job type', 'group' => 'Job roles', 'max' => 40, 'uses' => [['jd_uploads x', 'job_type', '']]],
+        'budget' => ['label' => 'Job budget', 'group' => 'Job roles', 'max' => 80, 'uses' => [['jd_uploads x', 'budget', '']]],
+        'notice_period' => ['label' => 'Notice period', 'group' => 'Candidate screening', 'max' => 100, 'uses' => [['candidate_resumes cr', 'screening_notice_period', '']]],
+        'ctc_range_india' => ['label' => 'CTC ranges: India', 'group' => 'Candidate screening', 'max' => 100, 'uses' => $ctc($india)],
+        'ctc_range_us' => ['label' => 'CTC ranges: USA', 'group' => 'Candidate screening', 'max' => 100, 'uses' => $ctc($us)],
+        'ctc_range_uk' => ['label' => 'CTC ranges: UK', 'group' => 'Candidate screening', 'max' => 100, 'uses' => $ctc($uk)],
+        'ctc_range_default' => ['label' => 'CTC ranges: other countries', 'group' => 'Candidate screening', 'max' => 100, 'uses' => $ctc($other)],
+        'shift_timing_india' => ['label' => 'Shift timings: India', 'group' => 'Candidate screening', 'max' => 100, 'uses' => $shift($india)],
+        'shift_timing_us' => ['label' => 'Shift timings: USA', 'group' => 'Candidate screening', 'max' => 100, 'uses' => $shift($us)],
+        'shift_timing_uk' => ['label' => 'Shift timings: UK', 'group' => 'Candidate screening', 'max' => 100, 'uses' => $shift($uk)],
+        'shift_timing_default' => ['label' => 'Shift timings: other countries', 'group' => 'Candidate screening', 'max' => 100, 'uses' => $shift($other)],
+        'location' => ['label' => 'Cities (locations)', 'group' => 'Candidate screening', 'max' => 80, 'uses' => []],
+        'interview_mode' => ['label' => 'Interview modes', 'group' => 'Interviews', 'max' => 30, 'uses' => [['candidate_interviews x', 'interview_mode', '']]],
+    ];
+}
+
+/** BA-G2: value rules like the Clients page. Returns '' when valid. */
+function master_value_error(string $value, array $cfg): string {
+    $len = function_exists('mb_strlen') ? mb_strlen($value, 'UTF-8') : strlen($value);
+    $max = (int)($cfg['max'] ?? 120);
+    if ($len < 1) return 'Enter a value.';
+    if ($len > $max) return "Values in this list must be {$max} characters or fewer.";
+    if (!preg_match("/^[\\p{L}\\p{N}\\p{Sc} .,&\\-()'\\/+:%]+$/u", $value)) {
+        return "Values can contain only letters, digits, currency symbols, spaces and . , & - ( ) ' / + : %";
+    }
+    if (!empty($cfg['days']) && !preg_match('/\d/', $value)) {
+        return 'A time limit must include the number of days (for example "45 Days"); the SLA due date is worked out from it.';
+    }
+    return '';
+}
+
+/** BA-G2: how many records use $value in list $key (jd_parameters_data lists only). */
+function master_value_usage(PDO $db, string $key, string $value): int {
+    $cfg = master_list_catalog()[$key] ?? null;
+    if (!$cfg) return 0;
+    $n = 0;
+    foreach ($cfg['uses'] as [$table, $col, $cond]) {
+        $alias = trim(explode(' ', $table)[1] ?? 'x');
+        $st = $db->prepare("SELECT COUNT(*) FROM {$table} WHERE {$alias}.{$col}=?" . ($cond !== '' ? " AND {$cond}" : ''));
+        $st->execute([$value]);
+        $n += (int)$st->fetchColumn();
+    }
+    return $n;
+}
+
+/** BA-G2: how many candidate screening records use a city. */
+function master_city_usage(PDO $db, array $loc): int {
+    $st = $db->prepare('SELECT COUNT(*) FROM candidate_resumes WHERE screening_country=? AND screening_state=? AND screening_city=?');
+    $st->execute([(string)$loc['country'], (string)$loc['state'], (string)$loc['city']]);
+    return (int)$st->fetchColumn();
+}
+
+/** HR-02: dashboard heading for the role. */
+function recruitment_dashboard_label(string $role): string {
+    return $role === 'hr' ? 'Recruitment Dashboard' : 'Dashboard';
+}
+function ensure_fix_i_schema(PDO $db): void {
+    // Group I (2026_12_fix_i_v1): match-result fingerprint (PERF-03), "name not found" flag (FILE-03),
+    // covering indexes for the Executive Dashboard / SLA checks (PERF-05) and paged lists (PERF-06).
+    try {
+        $done = $db->prepare('SELECT 1 FROM schema_migrations WHERE version=?');
+        $done->execute(['2026_12_fix_i_v1']);
+        if ($done->fetchColumn()) return;
+        if (!db_has_column($db, 'job_match_results', 'input_fingerprint')) {
+            $db->exec('ALTER TABLE job_match_results ADD COLUMN input_fingerprint CHAR(40) NULL DEFAULT NULL');
+        }
+        if (!db_has_column($db, 'candidate_resumes', 'name_needs_review')) {
+            $db->exec('ALTER TABLE candidate_resumes ADD COLUMN name_needs_review TINYINT(1) NOT NULL DEFAULT 0');
+        }
+        $idx = [
+            ['candidate_resumes', 'idx_cr_src_uploader', '(source_material_id, uploaded_by_user_id)'],
+            ['candidate_evaluation_reports', 'idx_rep_exec', '(assessment_generation_id, submitted_by_user_id, selected_by_user_id, is_onboarded, onboarding_decision)'],
+            ['recruiter_notifications', 'idx_notif_user_list', '(user_id, is_read, id)'],
+            ['candidate_evaluation_reports', 'idx_rep_people', '(submitted_by_user_id, selected_by_user_id, onboarded_by_user_id, is_selected, is_onboarded, onboarding_decision, assessment_generation_id)'],
+        ];
+        foreach ($idx as [$t, $name, $cols]) {
+            if (!db_has_index($db, $t, $name)) {
+                $db->exec("ALTER TABLE $t ADD INDEX $name $cols");
+            }
+        }
+        $db->prepare('INSERT IGNORE INTO schema_migrations (version) VALUES (?)')->execute(['2026_12_fix_i_v1']);
+    } catch (Throwable $e) {
+        error_log('ensure_fix_i_schema: ' . $e->getMessage());
+    }
+}
+
+/** FILE-06: stored resume / LinkedIn text is capped at 200 KB (the start is kept, truncation is noted at the end). */
+const RESUME_TEXT_MAX_BYTES = 204800;
+function cap_resume_text(?string $text, ?bool &$truncated = null): ?string {
+    $truncated = false;
+    if ($text === null || strlen($text) <= RESUME_TEXT_MAX_BYTES) return $text;
+    $truncated = true;
+    $note = "\n\n[Text truncated: only the first 200 KB of this document was kept.]";
+    return rtrim(mb_strcut($text, 0, RESUME_TEXT_MAX_BYTES - strlen($note), 'UTF-8')) . $note;
+}
+
+/** FILE-03: label stored when no candidate name could be read from the resume (never the file name). */
+const CANDIDATE_NAME_NOT_FOUND = 'Name not found';
+
+/** PERF-06: URL of the current page with some GET parameters replaced (null removes one). */
+function hz_list_url(array $set): string {
+    global $action;
+    $q = $_GET;
+    unset($q['action']);
+    foreach ($set as $k => $v) {
+        if ($v === null) unset($q[$k]); else $q[$k] = $v;
+    }
+    return route_url((string)$action, $q);
+}
+
+/** PERF-06: page links (50 per page). */
+function hz_render_pager(string $pageParam, int $page, int $pages, int $total, int $perPage, string $anchor = ''): string {
+    if ($total <= 0) return '';
+    $from = ($page - 1) * $perPage + 1;
+    $to = min($total, $page * $perPage);
+    $h = '<nav class="hz-pager" aria-label="Pages"><span class="hz-pager-info">Showing ' . $from . '–' . $to . ' of ' . number_format($total) . '</span>';
+    if ($pages > 1) {
+        $link = static function (int $p, string $label, bool $current = false, string $aria = '') use ($pageParam, $anchor): string {
+            if ($current) return '<span class="hz-pager-cur" aria-current="page">' . $label . '</span>';
+            return '<a href="' . e(hz_list_url([$pageParam => $p > 1 ? $p : null]) . $anchor) . '"' . ($aria !== '' ? ' aria-label="' . e($aria) . '"' : '') . '>' . $label . '</a>';
+        };
+        $h .= '<span class="hz-pager-links">';
+        if ($page > 1) $h .= $link($page - 1, '&lsaquo; Prev', false, 'Previous page');
+        $shown = array_unique(array_filter([1, $page - 2, $page - 1, $page, $page + 1, $page + 2, $pages], static fn(int $p): bool => $p >= 1 && $p <= $pages));
+        sort($shown);
+        $prev = 0;
+        foreach ($shown as $p) {
+            if ($prev && $p > $prev + 1) $h .= '<span class="hz-pager-gap">…</span>';
+            $h .= $link($p, (string)$p, $p === $page, 'Page ' . $p);
+            $prev = $p;
+        }
+        if ($page < $pages) $h .= $link($page + 1, 'Next &rsaquo;', false, 'Next page');
+        $h .= '</span>';
+    }
+    return $h . '</nav>';
+}
+
+/** Hidden inputs that keep the other GET parameters of the page when a list's search form is sent. */
+function hz_keep_get_inputs(array $dropPrefixes): string {
+    $h = '';
+    $walk = static function ($k, $v) use (&$walk, &$h): void {
+        if (is_array($v)) { foreach ($v as $kk => $vv) $walk($k . '[' . $kk . ']', $vv); return; }
+        $h .= '<input type="hidden" name="' . e((string)$k) . '" value="' . e((string)$v) . '">';
+    };
+    foreach ($_GET as $k => $v) {
+        if ($k === 'action') continue;
+        foreach ($dropPrefixes as $p) { if ($k === $p || str_starts_with((string)$k, $p . '_')) continue 2; }
+        $walk($k, $v);
+    }
+    return $h;
+}
+
+/** Minimal HTML element scan (tag, attrs, inner range) used to read table cells on the server. */
+function hz_html_elements(string $html): array {
+    static $void = ['br' => 1, 'input' => 1, 'img' => 1, 'hr' => 1, 'meta' => 1, 'link' => 1, 'wbr' => 1, 'source' => 1, 'col' => 1, 'area' => 1, 'base' => 1, 'embed' => 1, 'param' => 1, 'track' => 1];
+    $els = [];
+    $stack = [];
+    if (!preg_match_all('#<(/?)([a-zA-Z][a-zA-Z0-9]*)((?:[^>"\']|"[^"]*"|\'[^\']*\')*)>#', $html, $m, PREG_SET_ORDER | PREG_OFFSET_CAPTURE)) return [];
+    foreach ($m as $t) {
+        $tag = strtolower($t[2][0]);
+        $pos = $t[0][1];
+        $len = strlen($t[0][0]);
+        if ($t[1][0] === '/') {
+            for ($i = count($stack) - 1; $i >= 0; $i--) {
+                if ($els[$stack[$i]]['tag'] === $tag) {
+                    $els[$stack[$i]]['inner_end'] = $pos;
+                    $els[$stack[$i]]['end'] = $pos + $len;
+                    array_splice($stack, $i);
+                    break;
+                }
+            }
+            continue;
+        }
+        $els[] = ['tag' => $tag, 'attrs' => $t[3][0], 'start' => $pos, 'inner_start' => $pos + $len, 'inner_end' => strlen($html), 'end' => strlen($html)];
+        if (!isset($void[$tag]) && !str_ends_with(rtrim($t[3][0]), '/')) $stack[] = count($els) - 1;
+    }
+    return $els;
+}
+
+function hz_html_text(string $html): string {
+    $html = (string)preg_replace('#<(script|style)\b.*?</\1>#is', ' ', $html);
+    $txt = html_entity_decode(strip_tags((string)preg_replace('#<[^>]+>#', '$0 ', $html)), ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    return trim((string)preg_replace('/\s+/u', ' ', $txt));
+}
+
+function hz_html_attr(string $attrs, string $name): ?string {
+    if (preg_match('#\b' . preg_quote($name, '#') . '\s*=\s*("([^"]*)"|\'([^\']*)\')#i', $attrs, $m)) {
+        return html_entity_decode($m[2] !== '' || !isset($m[3]) ? $m[2] : $m[3], ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    }
+    return null;
+}
+
+/** Server version of hz-table-filters.js cellValues(): the filter values of one cell. */
+function hz_cell_filter_values(string $tdOpen, string $inner, string $mode): array {
+    $blank = static fn(string $v): bool => in_array($v, ['', '—', '-', '--'], true);
+    $fv = hz_html_attr($tdOpen, 'data-filter-value');
+    if ($fv !== null) { $fv = trim((string)preg_replace('/\s+/u', ' ', $fv)); return [$blank($fv) ? '(Not set)' : $fv]; }
+    $els = hz_html_elements($inner);
+    $badges = [];
+    $strong = null;
+    $drop = [];
+    foreach ($els as $el) {
+        $cls = ' ' . strtolower((string)(hz_html_attr($el['attrs'], 'class') ?? '')) . ' ';
+        $isBadge = (bool)preg_match('/\s(badge|hz-badge|hz-status-badge|chip)\s/', $cls);
+        if ($isBadge) {
+            $t = hz_html_text(substr($inner, $el['inner_start'], $el['inner_end'] - $el['inner_start']));
+            if ($t !== '') $badges[] = $t;
+        }
+        if ($strong === null && ($el['tag'] === 'strong' || $el['tag'] === 'b')) {
+            $strong = hz_html_text(substr($inner, $el['inner_start'], $el['inner_end'] - $el['inner_start']));
+        }
+        if ($isBadge || in_array($el['tag'], ['button', 'form'], true) || str_contains($cls, ' muted ')) $drop[] = [$el['start'], $el['end']];
+    }
+    if ($mode === 'multi') {
+        if ($badges) return $badges;
+        $v = hz_html_text($inner);
+    } elseif ($mode === 'text') {
+        if ($strong !== null) {
+            $v = $strong;
+        } else {
+            usort($drop, static fn(array $a, array $b): int => $b[0] <=> $a[0]);
+            $rest = $inner;
+            $lastStart = PHP_INT_MAX;
+            foreach ($drop as [$s, $en]) { if ($en > $lastStart) continue; $rest = substr($rest, 0, $s) . ' ' . substr($rest, $en); $lastStart = $s; }
+            $v = hz_html_text($rest);
+            if ($v === '') $v = $badges[0] ?? '';
+        }
+    } else {
+        $v = $badges ? $badges[0] : ($strong !== null ? $strong : hz_html_text($inner));
+    }
+    return [$blank($v) ? '(Not set)' : $v];
+}
+
+/**
+ * PERF-06: server-side paging, search and column filters for a list rendered as one HTML table.
+ * $html is the captured output of the table block (optionally with its scroll wrapper). Lists of up
+ * to $perPage rows with no active search are returned unchanged (the browser filters keep working);
+ * longer lists get a GET search/filter toolbar with the same columns as hz-table-filters.js, and only
+ * the current page of rows is sent. Parameters: <key>_q (search), <key>_f[col][] (filters), <key>_p (page).
+ */
+function hz_paged_table(string $html, string $key, int $perPage = 50, ?array $defaultCfg = null): string {
+    $low = strtolower($html);
+    $tpos = strpos($low, '<table');
+    if ($tpos === false || substr_count($low, '<table') !== 1) return $html;
+    $tOpenEnd = strpos($html, '>', $tpos);
+    $tEnd = strrpos($low, '</table>');
+    if ($tOpenEnd === false || $tEnd === false) return $html;
+    $tOpen = substr($html, $tpos, $tOpenEnd - $tpos + 1);
+    $cfgRaw = hz_html_attr($tOpen, 'data-hz-filter');
+    $cfg = $cfgRaw !== null ? (json_decode($cfgRaw, true) ?: []) : ($defaultCfg ?? ['search' => 'Search...']);
+    preg_match_all('#<tr\b#i', substr($html, 0, $tEnd), $trm, PREG_OFFSET_CAPTURE);
+    $rows = [];
+    foreach ($trm[0] as $t) {
+        $s = $t[1];
+        $e = stripos($html, '</tr>', $s);
+        if ($e === false || $e > $tEnd) return $html;
+        $rows[] = [$s, $e + 5];
+    }
+    $headIdx = -1;
+    foreach ($rows as $i => [$s, $e]) {
+        if (stripos(substr($html, $s, $e - $s), '<th') !== false) { $headIdx = $i; break; }
+    }
+    if ($headIdx < 0) return $html;
+    $headers = [];
+    preg_match_all('#<th\b([^>]*)>(.*?)</th>#is', substr($html, $rows[$headIdx][0], $rows[$headIdx][1] - $rows[$headIdx][0]), $thm, PREG_SET_ORDER);
+    foreach ($thm as $th) {
+        $span = max(1, (int)(hz_html_attr($th[1], 'colspan') ?? 1));
+        for ($k = 0; $k < $span; $k++) $headers[] = hz_html_text($th[2]);
+    }
+    $colCount = count($headers);
+    $body = array_slice($rows, $headIdx + 1);
+    if (!$body) return $html;
+    $data = [];
+    foreach ($body as [$s, $e]) {
+        $rh = substr($html, $s, $e - $s);
+        preg_match_all('#<td\b([^>]*)>#i', $rh, $tdm);
+        if (count($tdm[0]) === 1 && (int)(hz_html_attr($tdm[1][0], 'colspan') ?? 1) > 1) continue; // empty-state row
+        if (preg_match('#^<tr\b[^>]*style="[^"]*display\s*:\s*none#i', $rh)) continue;
+        $data[] = $rh;
+    }
+    $q = trim((string)($_GET[$key . '_q'] ?? ''));
+    $fsel = is_array($_GET[$key . '_f'] ?? null) ? $_GET[$key . '_f'] : [];
+    $hasFilter = $q !== '' || array_filter($fsel);
+    if (count($data) <= $perPage && !$hasFilter) return $html;
+
+    // Column filters, as in hz-table-filters.js (header label exact, then prefix match).
+    $filters = [];
+    $cellCache = [];
+    $cellsOf = static function (int $ri) use (&$cellCache, $data): array {
+        if (!isset($cellCache[$ri])) {
+            preg_match_all('#<td\b([^>]*)>(.*?)</td>#is', $data[$ri], $cm, PREG_SET_ORDER);
+            $cells = [];
+            foreach ($cm as $c) {
+                $span = max(1, (int)(hz_html_attr($c[1], 'colspan') ?? 1));
+                for ($k = 0; $k < $span; $k++) $cells[] = $c;
+            }
+            $cellCache[$ri] = $cells;
+        }
+        return $cellCache[$ri];
+    };
+    foreach ((array)($cfg['cols'] ?? []) as $c) {
+        $spec = is_string($c) ? ['col' => $c] : (array)$c;
+        $want = strtolower(trim((string)preg_replace('/\s+/', ' ', (string)($spec['col'] ?? ''))));
+        $idx = -1;
+        foreach ($headers as $i => $h) { if (strtolower($h) === $want) { $idx = $i; break; } }
+        if ($idx < 0 && $want !== '') foreach ($headers as $i => $h) { if (str_starts_with(strtolower($h), $want)) { $idx = $i; break; } }
+        if ($idx < 0) continue;
+        $mode = (string)($spec['mode'] ?? 'auto');
+        $vals = [];
+        $seen = [];
+        foreach ($data as $ri => $rh) {
+            $cell = $cellsOf($ri)[$idx] ?? null;
+            $v = $cell ? hz_cell_filter_values('<td' . $cell[1] . '>', $cell[2], $mode) : ['(Not set)'];
+            $vals[$ri] = $v;
+            foreach ($v as $vv) $seen[$vv] = true;
+        }
+        $values = array_keys($seen);
+        usort($values, static function ($a, $b): int {
+            if ($a === '(Not set)') return 1;
+            if ($b === '(Not set)') return -1;
+            return strnatcasecmp((string)$a, (string)$b);
+        });
+        if (count($values) < 2 && empty($spec['always'])) continue;
+        $filters[] = ['idx' => $idx, 'label' => (string)($spec['label'] ?? $headers[$idx]), 'values' => $values, 'rows' => $vals];
+    }
+    $keep = [];
+    foreach ($data as $ri => $rh) {
+        if ($q !== '' && mb_stripos(hz_html_text($rh), $q) === false) continue;
+        foreach ($filters as $f) {
+            $sel = array_map('strval', (array)($fsel[$f['idx']] ?? []));
+            if ($sel && !array_intersect($f['rows'][$ri], $sel)) continue 2;
+        }
+        $keep[] = $rh;
+    }
+    $total = count($keep);
+    $pages = max(1, (int)ceil($total / $perPage));
+    $page = min($pages, max(1, (int)($_GET[$key . '_p'] ?? 1)));
+    $pageRows = array_slice($keep, ($page - 1) * $perPage, $perPage);
+    $middle = $pageRows ? implode('', $pageRows) : '<tr class="hz-tf-nomatch"><td colspan="' . max(1, $colCount) . '" class="muted small">No records match the current search or filters.</td></tr>';
+
+    // Toolbar (GET form) and pager.
+    $plural = static function (string $l): string {
+        $l = trim($l);
+        if (preg_match('/status$/i', $l)) return $l . 'es';
+        if (preg_match('/(s|ed)$/i', $l)) return $l;
+        if (preg_match('/[^aeiou]y$/i', $l)) return substr($l, 0, -1) . 'ies';
+        return $l . 's';
+    };
+    $anchorId = 'hzList-' . $key;
+    $tb = '<form method="get" action="' . e(route_url((string)($GLOBALS['action'] ?? ''))) . '#' . $anchorId . '" id="' . e($anchorId) . '" class="hz-tf-toolbar hz-srv-toolbar" role="search">' . hz_keep_get_inputs([$key]);
+    if (($cfg['search'] ?? 'Search...') !== false) {
+        $ph = is_string($cfg['search'] ?? null) ? (string)$cfg['search'] : 'Search...';
+        $tb .= '<input type="search" name="' . e($key . '_q') . '" value="' . e($q) . '" class="hz-tf-search" placeholder="' . e($ph) . '" aria-label="' . e($ph) . '">';
+    }
+    foreach ($filters as $f) {
+        $sel = array_map('strval', (array)($fsel[$f['idx']] ?? []));
+        $sum = !$sel ? 'All ' . $plural($f['label']) : (count($sel) === 1 ? $sel[0] : $f['label'] . ': ' . count($sel) . ' selected');
+        $tb .= '<details class="hz-tf-multi' . ($sel ? ' is-active' : '') . '"><summary class="hz-tf-btn"><span class="hz-tf-sum">' . e($sum) . '</span><span aria-hidden="true">▾</span></summary><div class="hz-tf-menu" role="group" aria-label="' . e($f['label']) . '">';
+        foreach ($f['values'] as $v) {
+            $tb .= '<label><input type="checkbox" name="' . e($key . '_f[' . $f['idx'] . '][]') . '" value="' . e((string)$v) . '"' . (in_array((string)$v, $sel, true) ? ' checked' : '') . ' onchange="this.form.submit()"> ' . e((string)$v) . '</label>';
+        }
+        $tb .= '</div></details>';
+    }
+    $tb .= '<button type="submit" class="secondary btn-sm hz-srv-go">Search</button><div class="hz-tf-right"><span class="hz-tf-count">' . ($hasFilter ? 'Showing ' . number_format($total) . ' of ' . number_format(count($data)) : number_format(count($data)) . ' record' . (count($data) === 1 ? '' : 's')) . '</span>';
+    if ($hasFilter) $tb .= '<a class="hz-tf-clear" href="' . e(hz_list_url([$key . '_q' => null, $key . '_f' => null, $key . '_p' => null]) . '#' . $anchorId) . '">Clear filters</a>';
+    $tb .= '</div></form>';
+    $pager = hz_render_pager($key . '_p', $page, $pages, $total, $perPage, '#' . $anchorId);
+
+    // Toolbar goes before the table's scroll wrapper, the pager after it.
+    $before = substr($html, 0, $tpos);
+    $insAt = $tpos;
+    $wrapDepth = 0;
+    foreach (['<div class="hz-table-wrap"', '<div class="tw"', '<div style="overflow-x:auto"'] as $w) {
+        $wp = strrpos($before, $w);
+        if ($wp !== false && $wp < $insAt) {
+            $between = substr($html, $wp, $tpos - $wp);
+            $depth = substr_count(strtolower($between), '<div') - substr_count(strtolower($between), '</div');
+            if ($depth >= 1) { $insAt = $wp; $wrapDepth = $depth; }
+        }
+    }
+    $firstRow = $body[0][0];
+    $lastRow = end($body)[1];
+    $tag = (string)preg_replace('#\sdata-hz-filter\s*=\s*"[^"]*"#i', ' data-hz-paged="' . e($key) . '"', $tOpen);
+    $out = substr($html, 0, $insAt) . $tb . substr($html, $insAt, $tpos - $insAt) . $tag . substr($html, $tOpenEnd + 1, $firstRow - $tOpenEnd - 1) . $middle . substr($html, $lastRow, $tEnd + 8 - $lastRow);
+    $rest = substr($html, $tEnd + 8);
+    for ($k = 0; $k < $wrapDepth; $k++) {
+        if (preg_match('#^\s*</div>#i', $rest, $cm)) { $out .= $cm[0]; $rest = substr($rest, strlen($cm[0])); }
+    }
+    return $out . $pager . $rest;
+}
+
+/** PERF-06 / D-FU: same rule as render_qualified_and_rejected_sections() for splitting candidates. */
+function qualification_row_is_rejected(array $r): bool {
+    $scr = strtolower(trim((string)($r['screening_status'] ?? 'pending')));
+    return $scr === 'rejected' || ($r['match_score'] !== null && (float)$r['match_score'] < 50.0);
+}
+
+/**
+ * PERF-06 / D-FU / PERF-03: server-side search (cq) and paging (qp, rp; 50 per page) for the
+ * Qualified / Rejected candidate tables on the Recruiter dashboard and Job Match.
+ */
+function qualification_lists_page(array $qualified, array $rejected, int $perPage = 50): array {
+    $q = trim((string)($_GET['cq'] ?? ''));
+    $allTotal = count($qualified) + count($rejected);
+    if ($q !== '') {
+        $hit = static function (array $r) use ($q): bool {
+            $hay = implode(' ', [(string)($r['candidate_name'] ?? ''), (string)($r['candidate_email'] ?? ''), (string)($r['candidate_phone'] ?? ''), (string)($r['filename'] ?? ''), (string)($r['role_or_topic'] ?? ''), (string)($r['screening_status'] ?? ''), (string)($r['assessment_status'] ?? '')]);
+            return mb_stripos($hay, $q) !== false;
+        };
+        $qualified = array_values(array_filter($qualified, $hit));
+        $rejected = array_values(array_filter($rejected, $hit));
+    }
+    $out = ['search' => $q, 'all_total' => $allTotal];
+    foreach (['qualified' => ['qp', 'qualifiedCandidatesPanel'], 'rejected' => ['rp', 'rejectedCandidatesPanel']] as $k => [$param, $anchor]) {
+        $list = $k === 'qualified' ? $qualified : $rejected;
+        $total = count($list);
+        $pages = max(1, (int)ceil($total / $perPage));
+        $page = min($pages, max(1, (int)($_GET[$param] ?? 1)));
+        $out[$k] = array_slice($list, ($page - 1) * $perPage, $perPage);
+        $out[$k . '_meta'] = ['total' => $total, 'pager' => $total > $perPage ? hz_render_pager($param, $page, $pages, $total, $perPage, '#' . $anchor) : '', 'filtered' => $q !== ''];
+    }
+    $out['search_html'] = '';
+    if ($allTotal > $perPage || $q !== '') {
+        $out['search_html'] = '<form method="get" action="' . e(route_url((string)($GLOBALS['action'] ?? 'dashboard'))) . '#qualifiedCandidatesPanel" class="hz-tf-toolbar hz-srv-toolbar" role="search">' . hz_keep_get_inputs(['cq', 'qp', 'rp'])
+            . '<input type="search" name="cq" value="' . e($q) . '" class="hz-tf-search" placeholder="Search candidate, email, phone, job role or status..." aria-label="Search candidates">'
+            . '<button type="submit" class="secondary btn-sm hz-srv-go">Search</button><div class="hz-tf-right"><span class="hz-tf-count">' . ($q !== '' ? 'Showing ' . number_format(count($qualified) + count($rejected)) . ' of ' . number_format($allTotal) : number_format($allTotal) . ' candidates') . '</span>'
+            . ($q !== '' ? '<a class="hz-tf-clear" href="' . e(hz_list_url(['cq' => null, 'qp' => null, 'rp' => null]) . '#qualifiedCandidatesPanel') . '">Clear search</a>' : '') . '</div></form>';
+    }
+    return $out;
+}
+
+/** Rows of the current Qualified / Rejected pages (score details are built only for these). */
+function qualification_lists_visible_rows(array $rows): array {
+    $qualified = [];
+    $rejected = [];
+    foreach ($rows as $r) {
+        if (qualification_row_is_rejected($r)) $rejected[] = $r; else $qualified[] = $r;
+    }
+    $p = qualification_lists_page($qualified, $rejected);
+    return array_merge($p['qualified'], $p['rejected']);
+}
+
+/** True when a Qualified / Rejected page, search or filter was requested by GET (open the list panel). */
+function qualification_lists_requested(): bool {
+    return isset($_GET['cq']) || isset($_GET['qp']) || isset($_GET['rp']);
+}
+
+/**
+ * PERF-03 / REC-19: server-side search, status filters and paging (50 per page) for the Job Match
+ * "Candidate Match & Screening Summary" table. Uses the same row data-* attributes and rules as
+ * filterMatchSummaryRows(); GET ms_q, ms_st[], ms_rej, ms_p. Small lists are returned unchanged.
+ */
+function match_summary_paged_table(string $html, int $perPage = 50): string {
+    if (!preg_match_all('#<tr class="match-summary-row"[^>]*>.*?</tr>#is', $html, $m, PREG_OFFSET_CAPTURE)) return $html;
+    $rows = $m[0];
+    $q = mb_strtolower(trim((string)($_GET['ms_q'] ?? '')));
+    $st = array_values(array_filter(array_map('strval', (array)($_GET['ms_st'] ?? [])), static fn(string $v): bool => str_contains($v, ':')));
+    $rejStatus = (bool)array_intersect($st, ['status:Rejected', 'status:Disqualified']);
+    $showRej = (($_GET['ms_rej'] ?? '') === '1') || $rejStatus;
+    $hasFilter = $q !== '' || $st || $showRej;
+    if (count($rows) <= $perPage && !$hasFilter) return $html;
+    $keep = [];
+    foreach ($rows as [$rh]) {
+        $open = substr($rh, 0, (int)strpos($rh, '>') + 1);
+        $isRej = hz_html_attr($open, 'data-rejected') === '1';
+        if ($isRej && !$showRej) continue;
+        if ($q !== '' && !str_contains((string)hz_html_attr($open, 'data-search'), $q)) continue;
+        if ($st) {
+            $ok = false;
+            foreach ($st as $v) {
+                [$attr, $val] = explode(':', $v, 2);
+                if ((string)hz_html_attr($open, 'data-' . $attr) === $val) { $ok = true; break; }
+            }
+            if (!$ok) continue;
+        }
+        $keep[] = (string)preg_replace('#^(<tr class="match-summary-row"[^>]*?) style="display:none"#i', '$1', $rh);
+    }
+    $total = count($keep);
+    $pages = max(1, (int)ceil($total / $perPage));
+    $page = min($pages, max(1, (int)($_GET['ms_p'] ?? 1)));
+    $first = $rows[0][1];
+    $lastRow = end($rows);
+    $last = $lastRow[1] + strlen($lastRow[0]);
+    $after = substr($html, $last);
+    if ($total === 0) $after = str_replace('<tr id="matchSummaryEmptyFilterRow" style="display:none">', '<tr id="matchSummaryEmptyFilterRow">', $after);
+    $out = substr($html, 0, $first) . implode('', array_slice($keep, ($page - 1) * $perPage, $perPage)) . $after;
+    $state = ['q' => (string)($_GET['ms_q'] ?? ''), 'st' => $st, 'rej' => $showRej, 'base' => hz_list_url(['ms_q' => null, 'ms_st' => null, 'ms_rej' => null, 'ms_p' => null])];
+    $out .= hz_render_pager('ms_p', $page, $pages, $total, $perPage, '#candidateScreeningTable');
+    $out .= '<p class="muted small" style="margin:6px 0 0">' . number_format(count($rows)) . ' candidates for this job; search and filters apply to all of them.</p>';
+    $out .= '<script>(function(){var P=' . safe_json_encode($state, '{}') . ';function navMs(src){var st=[],h=document.getElementById("matchSummaryStatusFilter"),tog=document.getElementById("matchShowRejectedToggle"),qEl=document.getElementById("matchSummarySearch");if(h&&h.value&&h.value!=="all")st=h.value.split("|");var isRej=st.some(function(v){return v==="status:Rejected"||v==="status:Disqualified";});var rej=tog?tog.checked:false;if(src==="status")rej=isRej;if(src==="toggle"&&!rej&&isRej){st=st.filter(function(v){return v!=="status:Rejected"&&v!=="status:Disqualified";});}var u=new URL(P.base,location.href);var q=qEl?qEl.value.trim():"";if(q)u.searchParams.set("ms_q",q);st.forEach(function(v){u.searchParams.append("ms_st[]",v);});if(rej)u.searchParams.set("ms_rej","1");location.href=u.toString()+"#candidateScreeningTable";}var timer=null;document.addEventListener("DOMContentLoaded",function(){var qEl=document.getElementById("matchSummarySearch"),tog=document.getElementById("matchShowRejectedToggle");if(qEl){qEl.value=P.q;qEl.addEventListener("keydown",function(e){if(e.key==="Enter"){e.preventDefault();clearTimeout(timer);navMs("search");}});}document.querySelectorAll(".match-status-cb").forEach(function(c){c.checked=P.st.indexOf(c.value)!==-1;});if(tog)tog.checked=!!P.rej;if(typeof syncMatchStatusMulti==="function")syncMatchStatusMulti(true);window.filterMatchSummaryRows=function(src){if(!src){if(typeof syncProceedAssessmentState==="function")syncProceedAssessmentState();return;}clearTimeout(timer);if(src==="search"){timer=setTimeout(function(){navMs("search");},900);}else{navMs(src);}};});})();</script>';
+    return $out;
+}
+
+/** PERF-03: the "Potential Candidate Profiles" picker, loaded when the dialog opens. */
+function render_past_resumes_picker_html(array $eligiblePastResumes): string {
+    if (!$eligiblePastResumes) {
+        return '<p class="muted" style="margin:6px 0">No eligible past submitted resumes found (onboarded and auto-rejected resumes are excluded).</p>';
+    }
+    $h = '<div style="overflow-x:auto"><table id="pastResumesPickerTable"><tr><th style="width:44px;text-align:center"><input type="checkbox" id="pastResumesSelectAllCb" onchange="toggleAllPastResumes(this.checked)" title="Select All" aria-label="Select all eligible resumes"></th><th>Candidate</th><th>Previous Job Role</th><th>Match Score</th><th>Status</th><th>Submitted At</th></tr>';
+    foreach ($eligiblePastResumes as $pr) {
+        $prId = (int)$pr['id'];
+        $cName = trim((string)($pr['candidate_name'] ?? '')) ?: (trim((string)($pr['filename'] ?? '')) ?: 'Candidate #' . $prId);
+        $cEmail = trim((string)($pr['candidate_email'] ?? ''));
+        $cRole = trim((string)($pr['role_or_topic'] ?? '')) ?: 'Job Role';
+        $mScoreTxt = $pr['match_score'] !== null ? round((float)$pr['match_score'], 1) . '%' : '—';
+        $searchStr = strtolower($cName . ' ' . $cEmail . ' ' . $cRole . ' ' . (string)($pr['filename'] ?? ''));
+        $h .= '<tr class="past-resume-pick-row" data-search="' . e($searchStr) . '">'
+            . '<td style="text-align:center"><input type="checkbox" class="past-resume-pick-cb" value="' . $prId . '" onchange="syncPastSelectedCount()" aria-label="Select ' . e($cName) . '"></td>'
+            . '<td><strong>' . e($cName) . '</strong>' . ($cEmail !== '' ? '<br><span class="muted small">' . e($cEmail) . '</span>' : '') . (!empty($pr['filename']) ? '<br><span class="muted small">' . e((string)$pr['filename']) . '</span>' : '') . '</td>'
+            . '<td><strong>' . e($cRole) . '</strong></td>'
+            . '<td><strong>' . e($mScoreTxt) . '</strong></td>'
+            . '<td>' . render_status_badge(resolve_past_resume_single_status($pr)) . '</td>'
+            . '<td class="small">' . e((string)$pr['created_at']) . '</td></tr>';
+    }
+    return $h . '</table></div>';
+}
+
+/** FILE-03: inline "name not found" notice with a small form to enter the candidate's name. */
+function render_candidate_name_fix_form(int $resumeId, string $returnTo): string {
+    return '<div class="hz-name-fix"><span class="badge" style="background:#fef3c7!important;color:#92400e!important">Name not found in resume</span>'
+        . '<form method="post" class="hz-name-fix-form"><input type="hidden" name="_csrf" value="' . e(csrf_token()) . '"><input type="hidden" name="_action" value="update-candidate-name"><input type="hidden" name="resume_id" value="' . $resumeId . '"><input type="hidden" name="return_to" value="' . e($returnTo) . '">'
+        . '<input name="candidate_name" required minlength="2" maxlength="150" placeholder="Enter candidate name" aria-label="Candidate name"><button type="submit" class="secondary btn-sm">Save name</button></form></div>';
+}
+
+/** FILE-04: per-file result of the last bulk upload (saved / skipped / failed with the reason), shown once on Job Match. */
+function render_bulk_upload_report(): void {
+    $rep = $_SESSION['bulk_upload_report'] ?? null;
+    unset($_SESSION['bulk_upload_report']);
+    if (!is_array($rep) || !$rep) return;
+    $tone = ['saved' => 'background:#ecfdf5!important;color:#065f46!important', 'skipped' => 'background:#fef3c7!important;color:#92400e!important', 'failed' => 'background:#fee4e2!important;color:#b91c1c!important'];
+    $label = ['saved' => 'Saved', 'skipped' => 'Skipped', 'failed' => 'Failed'];
+    echo '<div id="bulkUploadReportPanel" class="panel" style="margin-bottom:16px"><div class="kpi" style="margin-bottom:10px"><div><h3 style="margin:0">Upload summary</h3><p class="muted small" style="margin:4px 0 0">Every file from your last upload and what happened to it.</p></div></div>';
+    echo '<div style="overflow-x:auto"><table><tr><th>File</th><th>Result</th><th>Details</th></tr>';
+    foreach ($rep as $r) {
+        $res = (string)($r['result'] ?? 'failed');
+        echo '<tr><td><strong>' . e((string)($r['file'] ?? '')) . '</strong></td><td><span class="badge" style="' . ($tone[$res] ?? $tone['failed']) . '">' . e($label[$res] ?? 'Failed') . '</span></td><td class="small">' . e((string)($r['reason'] ?? '') ?: '—') . '</td></tr>';
+    }
+    echo '</table></div></div>';
+}
 /**
  * Group B fixes (December 2026):
  *  - users.email_verified_at + single-use verification token (CAND-02). Accounts present at migration time count as verified.
@@ -2981,7 +4337,7 @@ function ensure_ba_q7_q10_schema(PDO $db): void {
 
 /** Interview modes offered in the interview window (BA-Q10). */
 function interview_mode_options(): array {
-    return ['Video call', 'Phone', 'In person'];
+    return get_master_data_options('interview_mode', ['Video call', 'Phone', 'In person']); // BA-G2: managed on Admin > Master lists
 }
 
 /** Statuses that have no result yet: a level in one of these can be removed by an Admin (BA-Q7). */
@@ -3083,6 +4439,10 @@ function notify_candidate_interview(PDO $db, int $reportId, string $level, strin
     $err = null;
     $ok = send_workflow_notification_email($to, $cand, "Interview {$status}: {$role}", "Interview {$status}", $intro, $rows, '', '', $status === 'Cancelled' ? '#DC2626' : '#7659D9', $err);
     record_audit('candidate_interview_email', 'evaluation_report', $reportId, ['level' => $level, 'status' => $status, 'result' => $ok ? 'sent' : 'failed']);
+    if (!$ok) {
+        // ADM-05: Admins hear about candidate emails that could not be delivered.
+        notify_admins_for_report($db, $reportId, 'email_failed', "Interview email not delivered: {$cand}", "The {$level} interview email ({$status}) to {$cand} for {$role} could not be sent" . ($err ? ': ' . $err : '.') . ' Contact the candidate another way.');
+    }
     return $ok ? 'sent' : 'failed';
 }
 
@@ -3162,7 +4522,7 @@ function generate_temp_password(): string {
 
 /** Password policy shared by change-password, setup and user management. */
 function password_meets_policy(string $pw): bool {
-    return strlen($pw) >= 16 && preg_match('/[A-Z]/', $pw) && preg_match('/[a-z]/', $pw) && preg_match('/[0-9]/', $pw) && preg_match('/[^A-Za-z0-9]/', $pw);
+    return strlen($pw) >= PASSWORD_MIN_LENGTH && preg_match('/[A-Z]/', $pw) && preg_match('/[a-z]/', $pw) && preg_match('/[0-9]/', $pw) && preg_match('/[^A-Za-z0-9]/', $pw);
 }
 
 /** True once any Admin account exists (the one-time setup page is then closed). */
@@ -3411,6 +4771,11 @@ function ensure_jd_assignment_schema(PDO $db): void {
     ensure_fix_b_schema($db);
     ensure_fix_c_schema($db);
     ensure_fix_d_schema($db);
+    ensure_fix_e_schema($db);
+    ensure_fix_f_schema($db);
+    ensure_fix_g_schema($db);
+    ensure_fix_h_schema($db);
+    ensure_fix_i_schema($db);
 }
 
 /* ---------- Client interview workflow (L1 / L2 / L3) ---------- */
@@ -3593,6 +4958,10 @@ function notify_report_team(PDO $db, int $reportId, string $type, string $title,
             send_workflow_notification_email($mail, trim((string)($u['full_name'] ?? '')) ?: 'Team Member', 'Hirenza Update: ' . $title, $badge, $message, $mailRows, 'View Evaluation Reports', $reportUrl, $accent, $mailErr);
         }
     }
+    // ADM-05: Admins get their own copy of these candidate events (one per event).
+    if (in_array($type, ['offer_declined', 'candidate_reopened', 'interview_level_removed'], true)) {
+        notify_admins_for_report($db, $reportId, $type, $title, $message);
+    }
     return count($seenUser);
 }
 
@@ -3627,6 +4996,15 @@ function render_interview_progress(array $levels, ?string $offer): string {
 }
 
 function render_interview_modal(array $ivData): void {
+    if ($ivData) {
+        // CONC-06: each row carries the version it was loaded with; the save is refused when it changed meanwhile.
+        $verSt = db()->query('SELECT id, row_version FROM candidate_evaluation_reports WHERE id IN (' . implode(',', array_map('intval', array_keys($ivData))) . ')');
+        foreach ($verSt->fetchAll() as $verRow) {
+            if (isset($ivData[(int)$verRow['id']]) && is_array($ivData[(int)$verRow['id']])) {
+                $ivData[(int)$verRow['id']]['ver'] = (int)$verRow['row_version'];
+            }
+        }
+    }
     $opts = [];
     foreach (interview_levels() as $lv) {
         $opts[$lv] = interview_status_options($lv);
@@ -3638,7 +5016,7 @@ function render_interview_modal(array $ivData): void {
         . '.hz-iv-level{border:1px solid #e6e3f2;border-radius:12px;padding:12px 14px;margin:0 0 10px;background:#fff}.hz-iv-level[disabled]{opacity:.55;background:#fafafa}.hz-iv-level legend{font-weight:700;color:#252238;padding:0 6px;font-size:13px}.hz-iv-grid{display:grid;grid-template-columns:1fr 1fr 1.4fr;gap:10px}.hz-iv-grid label{display:flex;flex-direction:column;gap:4px;font-size:12px;color:#55527a;font-weight:600;margin:0}.hz-iv-grid input,.hz-iv-grid select{margin:0}.hz-iv-lock{font-size:11px;color:#8a87a8;margin:6px 0 0}@media(max-width:640px){.hz-iv-grid{grid-template-columns:1fr}}</style>';
     echo '<div id="interviewModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="interviewModalTitle" onclick="if(event.target===this)closeInterviewModal()">';
     echo '<div class="modal-dialog" style="width:min(720px,100%)"><form method="post" id="interviewForm" novalidate style="margin:0">';
-    echo '<input type="hidden" name="_csrf" value="' . e(csrf_token()) . '"><input type="hidden" name="_action" value="save-interview-schedule"><input type="hidden" name="return_to" value="reports"><input type="hidden" name="report_id" id="ivReportId" value="">';
+    echo '<input type="hidden" name="_csrf" value="' . e(csrf_token()) . '"><input type="hidden" name="_action" value="save-interview-schedule"><input type="hidden" name="return_to" value="reports"><input type="hidden" name="report_id" id="ivReportId" value=""><input type="hidden" name="row_version" id="ivRowVersion" value="">';
     echo '<div class="modal-header"><div><h3 id="interviewModalTitle" style="margin:0;font-weight:700;color:#252238">Schedule Interview</h3><div class="muted small" id="ivSubtitle" style="margin-top:2px"></div></div><button type="button" class="modal-close" onclick="closeInterviewModal()" aria-label="Close">&times;</button></div>';
     echo '<div class="modal-body" style="max-height:70vh;overflow-y:auto"><div class="hz-iv-steps" id="ivSteps"></div>';
     foreach (interview_levels() as $i => $lv) {
@@ -3720,6 +5098,7 @@ function render_interview_modal(array $ivData): void {
     var r = D.rows[rid]; if (!r) return;
     curRid = rid;
     $('ivReportId').value = rid;
+    $('ivRowVersion').value = (r.ver === undefined || r.ver === null) ? '' : String(r.ver);
     $('ivSubtitle').textContent = (r.candidate || 'Candidate') + ' · ' + (r.role || 'Job Role') + (r.client ? ' · Client: ' + r.client : '');
     LV.forEach(function(lv){
       var cur = (r.levels && r.levels[lv]) || {};
@@ -3746,6 +5125,7 @@ function render_interview_modal(array $ivData): void {
       if ((d || t) && !s) err = 'Select a status for ' + lv + '.';
       else if (s && (!d || !t)) err = 'Enter the ' + lv + ' interview date and time.';
       else if (!s && old && old.status) err = lv + ' was already added and cannot be removed. Update its status instead.';
+      else if (s && ['Scheduled','Rescheduled','Cancelled','On Hold'].indexOf(s) < 0 && (!old || old.date !== d || old.time !== t || old.status !== s) && new Date(d + 'T' + t).getTime() > Date.now()) err = lv + ': You can record a result after the interview time.';
       else if ((s === 'Scheduled' || s === 'Rescheduled') && (!old || old.date !== d || old.time !== t || old.status !== s)) {
         var when = new Date(d + 'T' + t);
         if (!(when.getTime() > Date.now())) err = lv + ': a ' + s + ' interview must be in the future. Use a past date only to record a result such as Selected or Rejected.';
@@ -4385,7 +5765,7 @@ function notify_account_managers_of_submission(PDO $db, int $sourceId, string $j
     $title = $count === 1
         ? "Candidate Submitted: " . ($submittedItems[0]['name'] ?: 'Candidate')
         : "{$count} Candidate(s) Submitted for {$jobTitle}";
-    $msg = "{$actorName} ({$actorLabel}) submitted {$count} candidate resume(s) ({$uploadTypeLabel}) for {$jobTitle}. Qualified: {$qualifiedCnt}, Auto-Rejected (<50%): {$rejectedCnt}. Details: {$summaryStr}";
+    $msg = "{$actorName} ({$actorLabel}) submitted {$count} candidate resume(s) ({$uploadTypeLabel}) for {$jobTitle}. Qualified (above 50%): {$qualifiedCnt}, Auto-rejected (50% or below): {$rejectedCnt}. Details: {$summaryStr}";
 
     $notifStmt = $db->prepare('INSERT INTO recruiter_notifications (user_id,type,title,message,candidate_name,candidate_email,job_title,score_percentage,is_read) VALUES (?,?,?,?,?,?,?,?,0)');
     $portalUrl = application_base_url() . '/dashboard';
@@ -4449,10 +5829,12 @@ function refresh_jd_vacancy_fill_status(PDO $db, int $sourceId, bool $allowReope
         $db->prepare("UPDATE jd_uploads SET job_status='Filled' WHERE id=?")->execute([$sourceId]);
         $curStatus = 'Filled';
         $filledNow = true;
+        notify_admins_job_status($db, $sourceId, (string)$row['job_status'], 'Filled', 'all vacancies filled');
     } elseif ($allowReopen && $filled < $vac && strcasecmp($curStatus, 'Filled') === 0) {
         $db->prepare("UPDATE jd_uploads SET job_status='Open' WHERE id=?")->execute([$sourceId]);
         $curStatus = 'Open';
         $reopenedNow = true;
+        notify_admins_job_status($db, $sourceId, 'Filled', 'Open', 'a filled position became free');
     }
     return ['vacancies' => $vac, 'onboarded' => $filled, 'status' => $curStatus, 'filled_now' => $filledNow, 'reopened_now' => $reopenedNow];
 }
@@ -4782,6 +6164,32 @@ function run_candidate_job_match_analysis(PDO $db, int $sourceId, int $resumeId,
     $combinedCandidateText = trim((string)($resumeRow['resume_text'] ?? '') . ($linkedinContext !== '' ? "\n\n" . $linkedinContext : ''));
 
     $jdText = (string)($sourceRow['extracted_text'] ?? '');
+    // PERF-03: reuse the stored result while neither the resume (with LinkedIn) nor the JD text changed.
+    $matchFingerprint = sha1($jdText . "\x1E" . $combinedCandidateText . "\x1E" . trim((string)($resumeRow['linkedin_url'] ?? '')) . "\x1E" . (int)!empty($resumeRow['is_bulk_upload']));
+    $prevMatchStmt = $db->prepare('SELECT id, match_score, base_match_score, linkedin_penalty, input_fingerprint FROM job_match_results WHERE source_material_id=? AND candidate_resume_id=? ORDER BY id DESC LIMIT 1');
+    $prevMatchStmt->execute([$sourceId, $resumeId]);
+    $prevMatch = $prevMatchStmt->fetch();
+    if ($prevMatch && hash_equals((string)($prevMatch['input_fingerprint'] ?? ''), $matchFingerprint)) {
+        $prevFinal = round((float)$prevMatch['match_score'], 1);
+        if ($updateSession) {
+            $_SESSION['resume_id'] = $resumeId;
+            $_SESSION['jd_skills'] = extract_reference_skills($jdText);
+            $_SESSION['candidate_skills'] = array_values(array_unique(array_merge(extract_reference_skills((string)($resumeRow['resume_text'] ?? '')), extract_reference_skills($linkedinContext))));
+            $_SESSION['match_id'] = (int)$prevMatch['id'];
+            if (!empty($resumeRow['candidate_name'])) $_SESSION['candidate_name'] = (string)$resumeRow['candidate_name'];
+        }
+        return [
+            'match_id' => (int)$prevMatch['id'],
+            'final_score' => $prevFinal,
+            'base_score' => round((float)$prevMatch['base_match_score'], 1),
+            'penalty' => round((float)$prevMatch['linkedin_penalty'], 1),
+            'qualified' => $prevFinal >= 50.0,
+            'screening_status' => trim((string)($resumeRow['screening_status'] ?? '')) ?: 'Pending',
+            'screening_notes' => (string)($resumeRow['screening_notes'] ?? ''),
+            'candidate_name' => (string)($resumeRow['candidate_name'] ?: $resumeRow['filename'] ?: 'Candidate'),
+            'reused' => true,
+        ];
+    }
     $prompt = 'Compare this job description and candidate profile (resume + LinkedIn extracts). Return JSON: {"match_score":0-100,"matched_skills":[],"skill_gaps":[],"seniority_assessment":"..."}. Job: ' . $jdText . "\nCandidate Profile: " . $combinedCandidateText;
     $match = groq_request($prompt, 0);
     $usedAiMatch = is_array($match) && isset($match['match_score']);
@@ -4838,7 +6246,7 @@ function run_candidate_job_match_analysis(PDO $db, int $sourceId, int $resumeId,
         $penaltyReason = '-5% score reduction: candidate has no uploaded LinkedIn profile document or reference URL.';
     }
     $finalScore = round(max(0.0, $baseScore - $linkedinPenalty), 1);
-    $isQualified = ($finalScore >= 50.0);
+    $isQualified = match_score_passes($finalScore); // REC-06: above 50% qualifies
 
     $curScreen = trim((string)($resumeRow['screening_status'] ?? 'Pending'));
     $curAssess = trim((string)($resumeRow['assessment_status'] ?? 'Not Started'));
@@ -4849,7 +6257,7 @@ function run_candidate_job_match_analysis(PDO $db, int $sourceId, int $resumeId,
     $alreadyScreenedShortlisted = str_starts_with($curNotes, 'Recruiter Screening Shortlisted');
     if (!$isQualified) {
         $nextScreen = 'Rejected';
-        $nextNotes = "Auto-rejected on job match analysis ({$finalScore}% < 50% threshold).";
+        $nextNotes = "Auto-rejected on job match analysis ({$finalScore}%). " . match_threshold_rule_text();
     } else {
         if (!$alreadyScreenedShortlisted && in_array($curScreen, ['', 'Pending', 'Rejected', 'Shortlisted', 'Resume Shortlisted'], true)) {
             $nextScreen = 'Reviewed';
@@ -4858,7 +6266,7 @@ function run_candidate_job_match_analysis(PDO $db, int $sourceId, int $resumeId,
             $nextAssess = 'Pending';
         }
         if ($curNotes === '' || str_starts_with($curNotes, 'Auto-rejected') || str_starts_with($curNotes, 'Qualified')) {
-            $nextNotes = "Reviewed on job match analysis ({$finalScore}% >= 50% threshold — ready for recruiter screening).";
+            $nextNotes = "Reviewed on job match analysis ({$finalScore}%, above 50% — ready for recruiter screening).";
         }
     }
 
@@ -4884,7 +6292,7 @@ function run_candidate_job_match_analysis(PDO $db, int $sourceId, int $resumeId,
         'certifications_count' => count((array)($linkedinExtracted['certifications'] ?? [])),
     ];
 
-    $insert = $db->prepare('INSERT INTO job_match_results (source_material_id,candidate_resume_id,match_score,base_match_score,linkedin_penalty,score_breakdown,matched_skills,skill_gaps,seniority_assessment) VALUES (?,?,?,?,?,?,?,?,?)');
+    $insert = $db->prepare('INSERT INTO job_match_results (source_material_id,candidate_resume_id,match_score,base_match_score,linkedin_penalty,score_breakdown,matched_skills,skill_gaps,seniority_assessment,input_fingerprint) VALUES (?,?,?,?,?,?,?,?,?,?)');
     $insert->execute([
         $sourceId,
         $resumeId,
@@ -4895,6 +6303,7 @@ function run_candidate_job_match_analysis(PDO $db, int $sourceId, int $resumeId,
         safe_json_encode($matchedSkills, '[]'),
         safe_json_encode($skillGaps, '[]'),
         $match['seniority_assessment'] ?? null,
+        $matchFingerprint,
     ]);
     $matchId = (int)$db->lastInsertId();
 
@@ -4923,21 +6332,21 @@ function run_candidate_job_match_analysis(PDO $db, int $sourceId, int $resumeId,
     ];
 }
 
-function render_candidate_qualification_table(array $rows, bool $isQualifiedList, bool $includeRoleCol = false, string $panelContext = 'match', array &$skillsPayloadOut = []): void {
+function render_candidate_qualification_table(array $rows, bool $isQualifiedList, bool $includeRoleCol = false, string $panelContext = 'match', array &$skillsPayloadOut = [], array $pageMeta = []): void {
     $panelId = $isQualifiedList ? 'qualifiedCandidatesPanel' : 'rejectedCandidatesPanel';
-    $title = $isQualifiedList ? 'Qualified Candidates (&ge; 50% Match Score)' : 'Rejected Candidates (&lt; 50% Match Score / Auto-Rejected)';
+    $title = $isQualifiedList ? 'Qualified Candidates (above 50% Match Score)' : 'Rejected Candidates (50% or below / Auto-Rejected)';
     $desc = $isQualifiedList
         ? 'Review qualified match scores, skill gaps, screening status, and assessment progress.'
-        : 'Candidates automatically rejected during job match analysis (< 50%), or marked Rejected during screening.';
+        : 'Candidates automatically rejected during job match analysis (50% or below), or marked Rejected during screening. ' . match_threshold_rule_text();
     $badgeStyle = $isQualifiedList
         ? 'background:#ecfdf5!important;color:#065f46!important'
         : 'background:#fee4e2!important;color:#b91c1c!important';
 
     $subIcons = jd_assigned_meta_icons();
     echo '<div id="'.e($panelId).'" class="panel" style="margin-bottom:18px">';
-    echo '<div class="kpi" style="margin-bottom:10px"><div><h3 style="margin:0">'.$title.'</h3><p class="muted small" style="margin:4px 0 0">'.$desc.'</p></div><span class="badge" style="'.$badgeStyle.'">'.count($rows).' candidate(s)</span></div>';
+    echo '<div class="kpi" style="margin-bottom:10px"><div><h3 style="margin:0">'.$title.'</h3><p class="muted small" style="margin:4px 0 0">'.$desc.'</p></div><span class="badge" style="'.$badgeStyle.'">'.(int)($pageMeta['total'] ?? count($rows)).' candidate(s)</span></div>';
     if (!$rows) {
-        echo '<p class="muted small" style="margin:0">'.($isQualifiedList ? 'No qualified candidates found matching the current criteria.' : 'No rejected candidates (&lt; 50% match score).').'</p>';
+        echo '<p class="muted small" style="margin:0">'.($isQualifiedList ? 'No qualified candidates found matching the current criteria.' : 'No rejected candidates (50% or below).').'</p>';
         echo '</div>';
         return;
     }
@@ -4969,9 +6378,7 @@ function render_candidate_qualification_table(array $rows, bool $isQualifiedList
             $jdCnt = count($totalJdSkillsList);
             $matchCnt = count($matchedList);
         }
-        $baseFormulaTxt = $jdCnt > 0
-            ? 'round((' . $matchCnt . ' / ' . $jdCnt . ') × 100, 1) = ' . (string)$baseVal . '%'
-            : ($baseVal !== null ? (string)$baseVal . '%' : '--');
+        $baseFormulaTxt = match_score_formula_text($matchCnt, $jdCnt, $baseVal, $scoreVal, round((float)($row['linkedin_penalty'] ?? ($breakdown['linkedin_penalty'] ?? 0)), 1), (string)($breakdown['penalty_reason'] ?? ''));
         $hasLiDoc = trim((string)($row['linkedin_text'] ?? '')) !== '';
         $hasLiUrl = trim((string)($row['linkedin_url'] ?? '')) !== '';
         $liStatusBadgeText = $hasLiDoc ? 'LinkedIn PDF' : ($hasLiUrl ? 'LinkedIn URL' : 'Missing (-5%)');
@@ -4984,7 +6391,7 @@ function render_candidate_qualification_table(array $rows, bool $isQualifiedList
             'linkedin_status' => $liStatusBadgeText,
             'penalty_reason' => (string)($breakdown['penalty_reason'] ?? ''),
         ];
-        $scoreColor = ($scoreVal !== null && $scoreVal >= 50.0) ? '#065f46' : '#b91c1c';
+        $scoreColor = match_score_passes($scoreVal) ? '#065f46' : '#b91c1c';
         $scoreBtnOnclick = ($panelContext === 'dashboard')
             ? 'showDashboardScoreDetails('.$rid.')'
             : 'openQualSkillsModal('.$rid.', \'base\')';
@@ -4995,8 +6402,8 @@ function render_candidate_qualification_table(array $rows, bool $isQualifiedList
         $scrDisplay = in_array(strtolower($scrStatus), ['shortlisted', 'resume shortlisted'], true) ? 'Resume Shortlisted' : $scrStatus;
         $reasonText = trim((string)($row['screening_notes'] ?? ''));
         if (!$isQualifiedList && $reasonText === '') {
-            if ($scoreVal !== null && $scoreVal < 50.0) {
-                $reasonText = 'Auto-rejected on job match analysis (' . $scoreVal . '% < 50% threshold).';
+            if ($scoreVal !== null && !match_score_passes($scoreVal)) {
+                $reasonText = 'Auto-rejected on job match analysis (' . $scoreVal . '%). ' . match_threshold_rule_text();
             } elseif (!empty($row['seniority_assessment'])) {
                 $reasonText = (string)$row['seniority_assessment'];
             }
@@ -5004,6 +6411,7 @@ function render_candidate_qualification_table(array $rows, bool $isQualifiedList
 
         echo '<tr>';
         echo '<td><strong>'.e($cName).'</strong>'
+            .(!empty($row['name_needs_review']) ? render_candidate_name_fix_form($rid, $panelContext === 'dashboard' ? 'dashboard' : 'match') : '')
             .($hasLiUrl ? ' <a href="'.e((string)$row['linkedin_url']).'" target="_blank" rel="noopener" title="LinkedIn Profile" aria-label="LinkedIn Profile" class="muted" style="vertical-align:middle">'.$subIcons['link'].'</a>' : '')
             .($cEmail !== '' ? '<br><span class="muted small">'.e($cEmail).'</span>' : '')
             .($cPhone !== '' ? '<br><span class="muted small">'.e($cPhone).'</span>' : '')
@@ -5043,7 +6451,7 @@ function render_candidate_qualification_table(array $rows, bool $isQualifiedList
         }
         echo '</div></td></tr>';
     }
-    echo '</table></div></div>';
+    echo '</table></div>'.(string)($pageMeta['pager'] ?? '').'</div>';
 }
 
 function render_qualified_and_rejected_sections(array $rows, bool $includeRoleCol = false, string $panelContext = 'match'): void {
@@ -5051,7 +6459,7 @@ function render_qualified_and_rejected_sections(array $rows, bool $includeRoleCo
     $rejected = [];
     foreach ($rows as $r) {
         $scr = strtolower(trim((string)($r['screening_status'] ?? 'pending')));
-        $isLowScore = ($r['match_score'] !== null && (float)$r['match_score'] < 50.0);
+        $isLowScore = ($r['match_score'] !== null && !match_score_passes((float)$r['match_score']));
         if ($scr === 'rejected' || $isLowScore) {
             $rejected[] = $r;
         } else {
@@ -5059,8 +6467,10 @@ function render_qualified_and_rejected_sections(array $rows, bool $includeRoleCo
         }
     }
     $skillsPayload = [];
-    render_candidate_qualification_table($qualified, true, $includeRoleCol, $panelContext, $skillsPayload);
-    render_candidate_qualification_table($rejected, false, $includeRoleCol, $panelContext, $skillsPayload);
+    $qrPage = qualification_lists_page($qualified, $rejected); // PERF-06 / D-FU: 50 per page, search on the server
+    echo $qrPage['search_html'];
+    render_candidate_qualification_table($qrPage['qualified'], true, $includeRoleCol, $panelContext, $skillsPayload, $qrPage['qualified_meta']);
+    render_candidate_qualification_table($qrPage['rejected'], false, $includeRoleCol, $panelContext, $skillsPayload, $qrPage['rejected_meta']);
 
     $skillsJson = json_encode($skillsPayload, JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT);
     echo '<div id="qualSkillsModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="qualSkillsModalTitle" onclick="if(event.target===this)closeQualSkillsModal()">';
@@ -5076,7 +6486,7 @@ function render_qualified_and_rejected_sections(array $rows, bool $includeRoleCo
         echo '<div class="modal-header"><div><h3 id="qualStatusModalTitle" style="margin:0">Update Candidate Status</h3><div id="qualStatusModalSub" class="muted small" style="margin-top:4px"></div></div><button type="button" class="modal-close" onclick="closeQualStatusModal()" aria-label="Close">&times;</button></div>';
         echo '<form method="post"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="update-candidate-status"><input type="hidden" name="resume_id" id="qualStatusResumeId" value="0">';
         echo '<div class="modal-body">';
-        echo '<p class="muted small" style="margin:0 0 10px">Candidates at or below 50% cannot be shortlisted. Screening is locked once an assessment exists, and closed candidates are brought back with Reopen (Closed Candidates). Every change is written to the audit log.</p>';
+        echo '<p class="muted small" style="margin:0 0 10px">'.e(match_threshold_rule_text()).' Screening is locked once an assessment exists, and closed candidates are brought back with Reopen (Closed Candidates). Every change is written to the audit log.</p>';
         echo '<div style="margin-bottom:12px"><label for="qualStatusScreenSel">Screening Status</label><select id="qualStatusScreenSel" name="screening_status" style="margin-bottom:0">';
         foreach (array_diff(screening_status_options(), ['Offer Declined']) as $so) {
             echo '<option value="'.e($so).'">'.e($so).'</option>';
@@ -5090,7 +6500,7 @@ function render_qualified_and_rejected_sections(array $rows, bool $includeRoleCo
         echo '</div><div class="modal-footer"><button type="button" class="secondary btn-sm" onclick="closeQualStatusModal()">Cancel</button><button type="submit" class="btn-sm">Save Status</button></div></form></div></div>';
     }
 
-    echo '<script>const qualSkillsModalMap='.$skillsJson.';function qSkEsc(v){return String(v??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}function qChipsHtml(arr,emptyMsg,cls){if(!arr||!arr.length)return \'<p class="muted small" style="margin:0">\'+qSkEsc(emptyMsg)+\'</p>\';return \'<div>\'+arr.map(function(v){return \'<span class="\'+(cls||"match-chip")+\'">\'+qSkEsc(v)+\'</span>\';}).join("")+\'</div>\';}function openQualSkillsModal(id,kind){var item=qualSkillsModalMap[String(id)];if(!item)return;var titleEl=document.getElementById("qualSkillsModalTitle"),subEl=document.getElementById("qualSkillsModalSubtitle"),body=document.getElementById("qualSkillsModalBody");subEl.textContent=item.name||"Candidate";var ms=item.matched||[],gs=item.gaps||[],ts=item.total_skills||[];if(kind==="base"){titleEl.textContent="Base Match Score Breakdown";var matchedSet={};ms.forEach(function(s){matchedSet[String(s).toLowerCase()]=true;});var totalHtml=!ts.length?\'<p class="muted small" style="margin:0">No JD skills detected.</p>\':\'<div>\'+ts.map(function(sk){var isHit=!!matchedSet[String(sk).toLowerCase()];return \'<span class="\'+(isHit?"match-chip":"match-chip gap")+\'">\'+qSkEsc(sk)+\'</span>\';}).join("")+\'</div>\';var html=\'<div class="score-basis-box" style="margin-top:0"><strong>Base Calculation (Skills Only):</strong> \'+qSkEsc(item.base_formula||"")+(item.linkedin_status?\'<div style="margin-top:6px"><strong>LinkedIn Status:</strong> \'+qSkEsc(item.linkedin_status)+(item.penalty_reason?\' &mdash; \'+qSkEsc(item.penalty_reason):"")+\'</div>\':"")+\'</div>\';html+=\'<div style="margin-bottom:14px"><div style="font-weight:700;color:#065f46;margin-bottom:6px">Matched JD Skills (\'+ms.length+\')</div>\'+qChipsHtml(ms,"No matched JD skills detected.","match-chip")+\'</div>\';html+=\'<div style="margin-bottom:14px"><div style="font-weight:700;color:#b91c1c;margin-bottom:6px">Skill Gaps (\'+gs.length+\')</div>\'+qChipsHtml(gs,"No skill gaps detected.","match-chip gap")+\'</div>\';html+=\'<div><div style="font-weight:700;color:#0f172a;margin-bottom:6px">Total JD Skills (\'+ts.length+\')\'+(gs.length?\' <span class="muted small" style="font-weight:400">(Purple = Matched, Red = Gap)</span>\':"")+\'</div>\'+totalHtml+\'</div>\';body.innerHTML=html;}else{titleEl.textContent="Skills & Skill Gaps";var sHtml=\'<div style="margin-bottom:14px"><div style="font-weight:700;color:#065f46;margin-bottom:6px">Matched Skills (\'+ms.length+\')</div>\'+qChipsHtml(ms,"No matched reference skills detected.","match-chip")+\'</div>\';sHtml+=\'<div><div style="font-weight:700;color:#b91c1c;margin-bottom:6px">Skill Gaps (\'+gs.length+\')</div>\'+qChipsHtml(gs,"No skill gaps detected.","match-chip gap")+\'</div>\';body.innerHTML=sHtml;}document.getElementById("qualSkillsModal").classList.add("open");}function closeQualSkillsModal(){var m=document.getElementById("qualSkillsModal");if(m)m.classList.remove("open");}function openQualStatusModal(id,name,scrSt,assSt){var m=document.getElementById("qualStatusModal");if(!m)return;document.getElementById("qualStatusResumeId").value=String(id);document.getElementById("qualStatusModalSub").textContent=name||"Candidate";var ss=document.getElementById("qualStatusScreenSel"),as=document.getElementById("qualStatusAssessSel");if(ss)ss.value=scrSt||"Pending";if(as)as.value=assSt||"Not Started";m.classList.add("open");}function closeQualStatusModal(){var m=document.getElementById("qualStatusModal");if(m)m.classList.remove("open");}document.addEventListener("keydown",function(e){if(e.key==="Escape"){closeQualSkillsModal();closeQualStatusModal();}});</script>';
+    echo '<script>const qualSkillsModalMap='.$skillsJson.';function qSkEsc(v){return String(v??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}function qChipsHtml(arr,emptyMsg,cls){if(!arr||!arr.length)return \'<p class="muted small" style="margin:0">\'+qSkEsc(emptyMsg)+\'</p>\';return \'<div>\'+arr.map(function(v){return \'<span class="\'+(cls||"match-chip")+\'">\'+qSkEsc(v)+\'</span>\';}).join("")+\'</div>\';}function openQualSkillsModal(id,kind){var item=qualSkillsModalMap[String(id)];if(!item)return;var titleEl=document.getElementById("qualSkillsModalTitle"),subEl=document.getElementById("qualSkillsModalSubtitle"),body=document.getElementById("qualSkillsModalBody");subEl.textContent=item.name||"Candidate";var ms=item.matched||[],gs=item.gaps||[],ts=item.total_skills||[];if(kind==="base"){titleEl.textContent="Base Match Score Breakdown";var matchedSet={};ms.forEach(function(s){matchedSet[String(s).toLowerCase()]=true;});var totalHtml=!ts.length?\'<p class="muted small" style="margin:0">No JD skills detected.</p>\':\'<div>\'+ts.map(function(sk){var isHit=!!matchedSet[String(sk).toLowerCase()];return \'<span class="\'+(isHit?"match-chip":"match-chip gap")+\'">\'+qSkEsc(sk)+\'</span>\';}).join("")+\'</div>\';var html=\'<div class="score-basis-box" style="margin-top:0"><strong>Score calculation:</strong> \'+qSkEsc(item.base_formula||"")+(item.linkedin_status?\'<div style="margin-top:6px"><strong>LinkedIn Status:</strong> \'+qSkEsc(item.linkedin_status)+(item.penalty_reason?\' &mdash; \'+qSkEsc(item.penalty_reason):"")+\'</div>\':"")+\'</div>\';html+=\'<div style="margin-bottom:14px"><div style="font-weight:700;color:#065f46;margin-bottom:6px">Matched JD Skills (\'+ms.length+\')</div>\'+qChipsHtml(ms,"No matched JD skills detected.","match-chip")+\'</div>\';html+=\'<div style="margin-bottom:14px"><div style="font-weight:700;color:#b91c1c;margin-bottom:6px">Skill Gaps (\'+gs.length+\')</div>\'+qChipsHtml(gs,"No skill gaps detected.","match-chip gap")+\'</div>\';html+=\'<div><div style="font-weight:700;color:#0f172a;margin-bottom:6px">Total JD Skills (\'+ts.length+\')\'+(gs.length?\' <span class="muted small" style="font-weight:400">(Purple = Matched, Red = Gap)</span>\':"")+\'</div>\'+totalHtml+\'</div>\';body.innerHTML=html;}else{titleEl.textContent="Skills & Skill Gaps";var sHtml=\'<div style="margin-bottom:14px"><div style="font-weight:700;color:#065f46;margin-bottom:6px">Matched Skills (\'+ms.length+\')</div>\'+qChipsHtml(ms,"No matched reference skills detected.","match-chip")+\'</div>\';sHtml+=\'<div><div style="font-weight:700;color:#b91c1c;margin-bottom:6px">Skill Gaps (\'+gs.length+\')</div>\'+qChipsHtml(gs,"No skill gaps detected.","match-chip gap")+\'</div>\';body.innerHTML=sHtml;}document.getElementById("qualSkillsModal").classList.add("open");}function closeQualSkillsModal(){var m=document.getElementById("qualSkillsModal");if(m)m.classList.remove("open");}function openQualStatusModal(id,name,scrSt,assSt){var m=document.getElementById("qualStatusModal");if(!m)return;document.getElementById("qualStatusResumeId").value=String(id);document.getElementById("qualStatusModalSub").textContent=name||"Candidate";var ss=document.getElementById("qualStatusScreenSel"),as=document.getElementById("qualStatusAssessSel");if(ss)ss.value=scrSt||"Pending";if(as)as.value=assSt||"Not Started";m.classList.add("open");}function closeQualStatusModal(){var m=document.getElementById("qualStatusModal");if(m)m.classList.remove("open");}document.addEventListener("keydown",function(e){if(e.key==="Escape"){closeQualSkillsModal();closeQualStatusModal();}});</script>';
 }
 
 function render_open_source_btn(int $sourceId, string $targetRoute, string $label, string $btnClass = 'btn-sm', bool $isHtml = false, string $title = ''): string {
@@ -5198,7 +6608,7 @@ function recruiter_screening_parameters(): array {
 }
 
 function render_match_proceed_actions(string $backRoute, string $backLabel, bool $canProceed, ?float $scorePct = null, string $candidateName = '', string $customError = ''): void {
-    if (!$canProceed) {
+    if (!$canProceed && !empty($GLOBALS['hzf_gate_banner'])) {
         if ($customError !== '') {
             echo '<div id="notQualifiedMatchError" class="panel" role="alert" style="border-left:4px solid #b91c1c;background:#fef2f2;color:#b91c1c;margin-bottom:14px">'.$customError.'</div>';
         } else {
@@ -5251,7 +6661,7 @@ function render_upload_screening_card_and_modal(PDO $db, int $sourceId, array $g
             'status:Reviewed' => 'Reviewed',
             'status:Resume Shortlisted' => 'Resume Shortlisted',
             'status:Disqualified' => 'Disqualified',
-            'status:Rejected' => 'Rejected (Auto ≤ 50%)',
+            'status:Rejected' => 'Rejected (Auto, 50% or below)',
             'created:Not Created' => 'Assessment Not Created',
             'created:Created' => 'Assessment Created',
             'submitted:Not Submitted' => 'Assessment Not Submitted',
@@ -5303,9 +6713,10 @@ JS;
             . '<div class="hz-summary-status-wrap">'.$matchStatusMultiHtml
             . '<button type="button" id="matchStatusInfoBtn" class="icon-action-btn skill-view-btn" onclick="openMatchStatusInfoModal()" title="View Status Details" aria-label="View Status Details">'.$icons['info'].'</button></div>'
             . '</div>'
-            . '<label class="hz-toggle-pill" for="matchShowRejectedToggle"><input type="checkbox" id="matchShowRejectedToggle" class="hz-toggle-input" onchange="filterMatchSummaryRows(\'toggle\')"><span class="hz-toggle-track" aria-hidden="true"><span class="hz-toggle-thumb"></span></span><span class="hz-toggle-text">Show Rejected (&le; 50%)</span></label>'
+            . '<label class="hz-toggle-pill" for="matchShowRejectedToggle"><input type="checkbox" id="matchShowRejectedToggle" class="hz-toggle-input" onchange="filterMatchSummaryRows(\'toggle\')"><span class="hz-toggle-track" aria-hidden="true"><span class="hz-toggle-thumb"></span></span><span class="hz-toggle-text">Show Rejected (50% or below)</span></label>'
             . '</div>';
         echo '<div id="proceedSelectionError" class="field-error" style="margin:0 0 10px"></div>';
+        ob_start(); // PERF-03: paged by match_summary_paged_table()
         echo '<div style="overflow-x:auto"><table id="candidateScreeningTable"><tr><th style="width:42px;text-align:center"><input type="checkbox" id="selectAllMatchShortlisted" title="Select all Resume Shortlisted candidates" onchange="toggleAllMatchShortlisted(this.checked)" style="width:auto;margin:0"></th><th>Candidate</th><th>Uploaded Date</th><th>Job Match Score</th><th>Skills &amp; Skill Gaps</th><th>Status</th><th>Action</th></tr>';
         foreach ($displayRows as $row) {
             $rowId = (int)$row['id'];
@@ -5358,9 +6769,7 @@ JS;
                 $rJdCnt = count($totalJdSkillsList);
                 $rMatchCnt = count($matchedList);
             }
-            $rBaseFormulaTxt = $rJdCnt > 0
-                ? 'round((' . $rMatchCnt . ' / ' . $rJdCnt . ') × 100, 1) = ' . (string)$rBase . '%'
-                : ($rBase !== null ? (string)$rBase . '%' : '--');
+            $rBaseFormulaTxt = match_score_formula_text($rMatchCnt, $rJdCnt, $rBase, $rScore, round((float)($row['linkedin_penalty'] ?? ($rBreak['linkedin_penalty'] ?? 0)), 1), (string)($rBreak['penalty_reason'] ?? ''));
             $rowCheckedKeys = [];
             if (!empty($row['screening_checks'])) {
                 $decChk = json_decode((string)$row['screening_checks'], true);
@@ -5453,7 +6862,7 @@ JS;
                 echo '<input type="checkbox" disabled title="Only Resume Shortlisted candidates can be selected" aria-label="Not shortlisted" style="width:auto;margin:0;opacity:0.4">';
             }
             echo '</td>';
-            echo '<td><strong>'.e($rName).'</strong>'.($rEmail !== '' ? '<br><span class="muted small">'.e($rEmail).'</span>' : '').($rPhone !== '' ? '<br><span class="muted small">'.e($rPhone).'</span>' : '').'</td>';
+            echo '<td><strong>'.e($rName).'</strong>'.(!empty($row['name_needs_review']) ? render_candidate_name_fix_form($rowId, 'match') : '').($rEmail !== '' ? '<br><span class="muted small">'.e($rEmail).'</span>' : '').($rPhone !== '' ? '<br><span class="muted small">'.e($rPhone).'</span>' : '').'</td>';
             echo '<td style="white-space:nowrap"><strong>'.e($upDateStr).'</strong>'.($upTimeStr !== '' ? '<br><span class="muted small">'.e($upTimeStr).'</span>' : '').'</td>';
             echo '<td><div style="display:flex;align-items:center;gap:8px;white-space:nowrap"><strong style="font-size:17px;color:'.$rScoreCol.'">'.($rScoreRounded !== null ? e((string)$rScoreRounded).'%' : 'Pending').'</strong><button type="button" class="icon-action-btn skill-view-btn" onclick="openCandidateSkillsModal('.$rowId.', \'base\')" title="View Base Match Score Breakdown" aria-label="View Base Match Score Breakdown">'.$icons['view'].'</button></div></td>';
             echo '<td style="min-width:190px">';
@@ -5476,7 +6885,7 @@ JS;
                 echo '<button type="button"'.($rowId === $rid ? ' id="startScreeningBtn"' : '').' class="icon-action-btn start-screening-icon-btn" onclick="openStartScreeningModal('.$rowId.', '.e(json_encode($rName)).', '.e(json_encode((string)$rScoreRounded)).', '.e(json_encode($rCustomRecruiterNote)).')" title="Start Screening" aria-label="Start Screening">'.$icons['screen'].'</button>';
                 echo '<button type="button" class="icon-action-btn icon-danger delete-match-resume-btn" onclick="submitDeleteMatchResume('.$rowId.')" title="Delete Resume" aria-label="Delete Resume">'.$icons['delete'].'</button>';
             } else {
-                echo '<span class="muted small">Not Qualified (&le; 50%)</span>';
+                echo '<span class="muted small" title="'.e(match_threshold_rule_text()).'">Not qualified (50% or below)</span>';
             }
             if ($evalRepId > 0) {
                 echo render_open_report_btn($evalRepId, $icons['report'], 'icon-action-btn', true, 'View Evaluation Report');
@@ -5486,9 +6895,18 @@ JS;
             echo '</div></td>';
             echo '</tr>';
         }
-        echo '<tr id="matchSummaryEmptyFilterRow" style="display:none"><td colspan="7" class="muted small">No candidates match the current filter. Toggle "Show Rejected (&le; 50%)" to view auto-rejected candidates.</td></tr>';
+        echo '<tr id="matchSummaryEmptyFilterRow" style="display:none"><td colspan="7" class="muted small">No candidates match the current filter. Toggle "Show Rejected (50% or below)" to view auto-rejected candidates.</td></tr>';
         echo '</table></div>';
+        echo match_summary_paged_table((string)ob_get_clean());
         echo '<form id="deleteMatchResumeForm" method="post" style="display:none"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="delete-match-resume"><input type="hidden" name="resume_id" id="deleteMatchResumeId" value="0"></form>';
+        // CONC-08: the screening forms send the version each candidate row was loaded with.
+        $fxVerSt = $db->prepare('SELECT id, row_version FROM candidate_resumes WHERE source_material_id=?');
+        $fxVerSt->execute([$sourceId]);
+        $fxVers = [];
+        foreach ($fxVerSt->fetchAll() as $fxV) {
+            $fxVers[(string)(int)$fxV['id']] = (int)$fxV['row_version'];
+        }
+        echo '<script>window.hzfResVer=' . (json_encode((object)$fxVers) ?: '{}') . ';document.addEventListener("DOMContentLoaded",function(){function setV(f,id){if(!f)return;var h=f.querySelector(\'input[name="row_version"]\');if(!h){h=document.createElement("input");h.type="hidden";h.name="row_version";f.appendChild(h);}var v=window.hzfResVer[String(id)];h.value=(v===undefined?"":String(v));}var sf=document.getElementById("startScreeningForm");if(sf)sf.addEventListener("submit",function(){var r=document.getElementById("screeningModalResumeId");setV(sf,r?r.value:0);},true);var od=window.submitDisqualifyCandidate;if(typeof od==="function"){window.submitDisqualifyCandidate=function(id,name){if(!confirm("Disqualify "+(name||"this candidate")+"? The candidate moves to Closed Candidates, where an Admin or Recruiter can reinstate it with a reason."))return;setV(document.getElementById("quickDisqualifyForm"),id);od(id,name);};}});</script>';
         echo '<form id="quickDisqualifyForm" method="post" style="display:none"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="submit-screening-checklist"><input type="hidden" name="resume_id" id="quickDisqualifyResumeId" value="0"><input type="hidden" name="screening_decision" value="disqualified"><input type="hidden" name="recruiter_notes" value="Disqualified from shortlisted candidates by recruiter."></form>';
         echo '<form id="proceedAssessmentForm" method="post" style="display:none"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="proceed-to-assessment"><div id="proceedAssessmentIdsWrap"></div></form>';
     }
@@ -5559,7 +6977,7 @@ JS;
         echo '<div class="modal-footer"><button type="button" class="secondary btn-sm" onclick="closeCandidateSkillsModal()">Close</button></div>';
         echo '</div></div>';
 
-        echo '<script>const candidateSkillsModalMap='.$skillsJson.';function candDetailsHtml(it){var loc=it.location||[it.city,it.state,it.country].filter(Boolean).join(", ");var f=[["Client Name",it.client],["Current CTC",it.current_ctc],["Expected CTC",it.expected_ctc],["Notice Period",it.notice_period],["Location",loc],["Shift Timings",it.shift_timings]];return \'<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin:0 0 14px;padding:12px;background:#f8f7fc;border:1px solid #ece9f6;border-radius:12px">\'+f.map(function(p){return \'<div><div class="muted small" style="font-weight:600">\'+p[0]+\'</div><div style="font-weight:600;color:#252238">\'+(p[1]?candSkillEsc(p[1]):\'<span class="muted" style="font-weight:400">Not provided</span>\')+\'</div></div>\';}).join("")+\'</div>\';}function candSkillEsc(v){return String(v??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}function candChipsHtml(arr,emptyMsg,cls){if(!arr||!arr.length)return \'<p class="muted small" style="margin:0">\'+candSkillEsc(emptyMsg)+\'</p>\';return \'<div>\'+arr.map(function(v){return \'<span class="\'+(cls||"match-chip")+\'">\'+candSkillEsc(v)+\'</span>\';}).join("")+\'</div>\';}function openCandidateSkillsModal(id,kind){var item=candidateSkillsModalMap[String(id)];if(!item)return;var titleEl=document.getElementById("candidateSkillsModalTitle"),subEl=document.getElementById("candidateSkillsModalSubtitle"),body=document.getElementById("candidateSkillsModalBody");subEl.textContent=item.name||"Candidate";var ms=item.matched||[],gs=item.gaps||[],ts=item.total_skills||[];if(kind==="base"||kind==="coverage"){titleEl.textContent="Base Match Score Breakdown";var matchedSet={};ms.forEach(function(s){matchedSet[String(s).toLowerCase()]=true;});var totalHtml=!ts.length?\'<p class="muted small" style="margin:0">No JD skills detected.</p>\':\'<div>\'+ts.map(function(sk){var isHit=!!matchedSet[String(sk).toLowerCase()];return \'<span class="\'+(isHit?"match-chip":"match-chip gap")+\'">\'+candSkillEsc(sk)+\'</span>\';}).join("")+\'</div>\';var html=\'<div class="score-basis-box" style="margin-top:0"><strong>Base Calculation (Skills Only):</strong> \'+candSkillEsc(item.base_formula||"")+\'</div>\';html+=\'<div style="margin-bottom:14px"><div style="font-weight:700;color:#065f46;margin-bottom:6px">Matched JD Skills (\'+ms.length+\')</div>\'+candChipsHtml(ms,"No matched JD skills detected.","match-chip")+\'</div>\';html+=\'<div style="margin-bottom:14px"><div style="font-weight:700;color:#b91c1c;margin-bottom:6px">Skill Gaps (\'+gs.length+\')</div>\'+candChipsHtml(gs,"No skill gaps detected.","match-chip gap")+\'</div>\';html+=\'<div><div style="font-weight:700;color:#0f172a;margin-bottom:6px">Total JD Skills (\'+ts.length+\')\'+(gs.length?\' <span class="muted small" style="font-weight:400">(Purple = Matched, Red = Gap)</span>\':"")+\'</div>\'+totalHtml+\'</div>\';body.innerHTML=html;}else if(kind==="skills"){titleEl.textContent="Skills & Skill Gaps";var sHtml=\'<div style="margin-bottom:14px"><div style="font-weight:700;color:#065f46;margin-bottom:6px">Matched Skills (\'+ms.length+\')</div>\'+candChipsHtml(ms,"No matched reference skills detected.","match-chip")+\'</div>\';sHtml+=\'<div><div style="font-weight:700;color:#b91c1c;margin-bottom:6px">Skill Gaps (\'+gs.length+\')</div>\'+candChipsHtml(gs,"No skill gaps detected.","match-chip gap")+\'</div>\';body.innerHTML=sHtml;}else{var isGap=(kind==="gaps");var list=isGap?gs:ms;titleEl.textContent=(isGap?"Skill Gaps":"Matched Skills")+" ("+list.length+")";body.innerHTML=candChipsHtml(list,isGap?"No skill gaps detected.":"No matched reference skills detected.",isGap?"match-chip gap":"match-chip");}body.insertAdjacentHTML("afterbegin",candDetailsHtml(item));document.getElementById("candidateSkillsModal").classList.add("open");}function closeCandidateSkillsModal(){var m=document.getElementById("candidateSkillsModal");if(m)m.classList.remove("open");}function openStartScreeningModal(id,name,score,existingNotes){var m=document.getElementById("startScreeningModal"),hid=document.getElementById("screeningModalResumeId"),sub=document.getElementById("startScreeningSubtitle"),notesEl=document.getElementById("screeningModalNotes");if(id&&hid)hid.value=String(id);if(name&&sub)sub.textContent=name+" · Job Match Score: "+String(score??"")+"%";if(notesEl)notesEl.value=(typeof existingNotes==="string"?existingNotes:"");var item=candidateSkillsModalMap[String(id)]||{};var keys=Array.isArray(item.checked_keys)?item.checked_keys.map(String):[];if(typeof scrDetailsPrefill==="function")scrDetailsPrefill(item);document.querySelectorAll(\'#startScreeningForm input[name="screening_checks[]"]\').forEach(function(cb){cb.checked=(keys.indexOf(String(cb.value))!==-1);});if(m)m.classList.add("open");}function closeStartScreeningModal(){var m=document.getElementById("startScreeningModal");if(m)m.classList.remove("open");}function submitDeleteMatchResume(id){var f=document.getElementById("deleteMatchResumeForm"),hid=document.getElementById("deleteMatchResumeId");if(!f||!hid)return;hid.value=String(id);f.submit();}function submitDeleteAllMatchResumes(){var f=document.getElementById("deleteAllMatchResumesForm");if(!f)return;f.submit();}function submitDisqualifyCandidate(id,name){var f=document.getElementById("quickDisqualifyForm"),hid=document.getElementById("quickDisqualifyResumeId");if(!f||!hid)return;hid.value=String(id);f.submit();}function toggleAllMatchShortlisted(checked){document.querySelectorAll(".match-shortlist-cb").forEach(function(cb){if(!cb.disabled)cb.checked=Boolean(checked);});syncProceedAssessmentState();}function filterMatchSummaryRows(source){var qEl=document.getElementById("matchSummarySearch"),stEl=document.getElementById("matchSummaryStatusFilter"),togEl=document.getElementById("matchShowRejectedToggle"),emptyEl=document.getElementById("matchSummaryEmptyFilterRow");var q=(qEl?qEl.value:"").toLowerCase().trim(),st=stEl?stEl.value:"all";var stList=(st&&st!=="all")?st.split("|"):[];var isRejStatus=stList.some(function(v){return v==="status:Rejected"||v==="status:Disqualified";});if(togEl){if(source==="status"){togEl.checked=isRejStatus;}else if(source==="toggle"){if(!togEl.checked&&isRejStatus){if(typeof dropRejectedMatchStatuses==="function")dropRejectedMatchStatuses();st=stEl?stEl.value:"all";stList=(st&&st!=="all")?st.split("|"):[];isRejStatus=false;}}else if(isRejStatus&&!togEl.checked){togEl.checked=true;}}var showRej=Boolean(togEl&&togEl.checked),shown=0;document.querySelectorAll(".match-summary-row").forEach(function(tr){var isRej=tr.getAttribute("data-rejected")==="1";var blob=tr.getAttribute("data-search")||"";var okRej=(showRej||!isRej);var okSt=(stList.length===0||stList.some(function(v){var i=v.indexOf(":");return i>0&&(tr.getAttribute("data-"+v.slice(0,i))||"")===v.slice(i+1);}));var okQ=(!q||blob.indexOf(q)>=0);var show=(okRej&&okSt&&okQ);tr.style.display=show?"":"none";if(show)shown++;});if(emptyEl)emptyEl.style.display=(shown===0)?"":"none";syncProceedAssessmentState();}function syncProceedAssessmentState(){var all=Array.from(document.querySelectorAll(".match-shortlist-cb")),checked=all.filter(function(cb){return cb.checked;}),master=document.getElementById("selectAllMatchShortlisted"),btn=document.getElementById("proceedAssessmentBtn"),err=document.getElementById("proceedSelectionError");if(master){master.disabled=(all.length===0);master.checked=(all.length>0&&checked.length===all.length);master.indeterminate=(checked.length>0&&checked.length<all.length);}if(btn){var ok=checked.length>0;btn.disabled=!ok;if(ok){btn.removeAttribute("aria-disabled");btn.style.opacity="";btn.style.cursor="";btn.removeAttribute("title");}else{btn.setAttribute("aria-disabled","true");btn.style.opacity="0.5";btn.style.cursor="not-allowed";btn.setAttribute("title","Select at least one Resume Shortlisted candidate to proceed");}}if(err&&checked.length>0)err.style.display="none";}function submitProceedToAssessment(){var checked=Array.from(document.querySelectorAll(".match-shortlist-cb:checked")),err=document.getElementById("proceedSelectionError"),wrap=document.getElementById("proceedAssessmentIdsWrap"),f=document.getElementById("proceedAssessmentForm");if(!checked.length){if(err){err.textContent="Select at least one Resume Shortlisted candidate before proceeding to Assessment.";err.style.display="block";}return;}if(!f||!wrap)return;wrap.innerHTML=checked.map(function(cb){return \'<input type="hidden" name="selected_shortlisted_ids[]" value="\'+Number(cb.value)+\'">\';}).join("");f.submit();}document.addEventListener("DOMContentLoaded",function(){filterMatchSummaryRows();});</script>';
+        echo '<script>const candidateSkillsModalMap='.$skillsJson.';function candDetailsHtml(it){var loc=it.location||[it.city,it.state,it.country].filter(Boolean).join(", ");var f=[["Client Name",it.client],["Current CTC",it.current_ctc],["Expected CTC",it.expected_ctc],["Notice Period",it.notice_period],["Location",loc],["Shift Timings",it.shift_timings]];return \'<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;margin:0 0 14px;padding:12px;background:#f8f7fc;border:1px solid #ece9f6;border-radius:12px">\'+f.map(function(p){return \'<div><div class="muted small" style="font-weight:600">\'+p[0]+\'</div><div style="font-weight:600;color:#252238">\'+(p[1]?candSkillEsc(p[1]):\'<span class="muted" style="font-weight:400">Not provided</span>\')+\'</div></div>\';}).join("")+\'</div>\';}function candSkillEsc(v){return String(v??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}function candChipsHtml(arr,emptyMsg,cls){if(!arr||!arr.length)return \'<p class="muted small" style="margin:0">\'+candSkillEsc(emptyMsg)+\'</p>\';return \'<div>\'+arr.map(function(v){return \'<span class="\'+(cls||"match-chip")+\'">\'+candSkillEsc(v)+\'</span>\';}).join("")+\'</div>\';}function openCandidateSkillsModal(id,kind){var item=candidateSkillsModalMap[String(id)];if(!item)return;var titleEl=document.getElementById("candidateSkillsModalTitle"),subEl=document.getElementById("candidateSkillsModalSubtitle"),body=document.getElementById("candidateSkillsModalBody");subEl.textContent=item.name||"Candidate";var ms=item.matched||[],gs=item.gaps||[],ts=item.total_skills||[];if(kind==="base"||kind==="coverage"){titleEl.textContent="Base Match Score Breakdown";var matchedSet={};ms.forEach(function(s){matchedSet[String(s).toLowerCase()]=true;});var totalHtml=!ts.length?\'<p class="muted small" style="margin:0">No JD skills detected.</p>\':\'<div>\'+ts.map(function(sk){var isHit=!!matchedSet[String(sk).toLowerCase()];return \'<span class="\'+(isHit?"match-chip":"match-chip gap")+\'">\'+candSkillEsc(sk)+\'</span>\';}).join("")+\'</div>\';var html=\'<div class="score-basis-box" style="margin-top:0"><strong>Score calculation:</strong> \'+candSkillEsc(item.base_formula||"")+\'</div>\';html+=\'<div style="margin-bottom:14px"><div style="font-weight:700;color:#065f46;margin-bottom:6px">Matched JD Skills (\'+ms.length+\')</div>\'+candChipsHtml(ms,"No matched JD skills detected.","match-chip")+\'</div>\';html+=\'<div style="margin-bottom:14px"><div style="font-weight:700;color:#b91c1c;margin-bottom:6px">Skill Gaps (\'+gs.length+\')</div>\'+candChipsHtml(gs,"No skill gaps detected.","match-chip gap")+\'</div>\';html+=\'<div><div style="font-weight:700;color:#0f172a;margin-bottom:6px">Total JD Skills (\'+ts.length+\')\'+(gs.length?\' <span class="muted small" style="font-weight:400">(Purple = Matched, Red = Gap)</span>\':"")+\'</div>\'+totalHtml+\'</div>\';body.innerHTML=html;}else if(kind==="skills"){titleEl.textContent="Skills & Skill Gaps";var sHtml=\'<div style="margin-bottom:14px"><div style="font-weight:700;color:#065f46;margin-bottom:6px">Matched Skills (\'+ms.length+\')</div>\'+candChipsHtml(ms,"No matched reference skills detected.","match-chip")+\'</div>\';sHtml+=\'<div><div style="font-weight:700;color:#b91c1c;margin-bottom:6px">Skill Gaps (\'+gs.length+\')</div>\'+candChipsHtml(gs,"No skill gaps detected.","match-chip gap")+\'</div>\';body.innerHTML=sHtml;}else{var isGap=(kind==="gaps");var list=isGap?gs:ms;titleEl.textContent=(isGap?"Skill Gaps":"Matched Skills")+" ("+list.length+")";body.innerHTML=candChipsHtml(list,isGap?"No skill gaps detected.":"No matched reference skills detected.",isGap?"match-chip gap":"match-chip");}body.insertAdjacentHTML("afterbegin",candDetailsHtml(item));document.getElementById("candidateSkillsModal").classList.add("open");}function closeCandidateSkillsModal(){var m=document.getElementById("candidateSkillsModal");if(m)m.classList.remove("open");}function openStartScreeningModal(id,name,score,existingNotes){var m=document.getElementById("startScreeningModal"),hid=document.getElementById("screeningModalResumeId"),sub=document.getElementById("startScreeningSubtitle"),notesEl=document.getElementById("screeningModalNotes");if(id&&hid)hid.value=String(id);if(name&&sub)sub.textContent=name+" · Job Match Score: "+String(score??"")+"%";if(notesEl)notesEl.value=(typeof existingNotes==="string"?existingNotes:"");var item=candidateSkillsModalMap[String(id)]||{};var keys=Array.isArray(item.checked_keys)?item.checked_keys.map(String):[];if(typeof scrDetailsPrefill==="function")scrDetailsPrefill(item);document.querySelectorAll(\'#startScreeningForm input[name="screening_checks[]"]\').forEach(function(cb){cb.checked=(keys.indexOf(String(cb.value))!==-1);});if(m)m.classList.add("open");}function closeStartScreeningModal(){var m=document.getElementById("startScreeningModal");if(m)m.classList.remove("open");}function submitDeleteMatchResume(id){var f=document.getElementById("deleteMatchResumeForm"),hid=document.getElementById("deleteMatchResumeId");if(!f||!hid)return;hid.value=String(id);f.submit();}function submitDeleteAllMatchResumes(){var f=document.getElementById("deleteAllMatchResumesForm");if(!f)return;f.submit();}function submitDisqualifyCandidate(id,name){var f=document.getElementById("quickDisqualifyForm"),hid=document.getElementById("quickDisqualifyResumeId");if(!f||!hid)return;hid.value=String(id);f.submit();}function toggleAllMatchShortlisted(checked){document.querySelectorAll(".match-shortlist-cb").forEach(function(cb){if(!cb.disabled)cb.checked=Boolean(checked);});syncProceedAssessmentState();}function filterMatchSummaryRows(source){var qEl=document.getElementById("matchSummarySearch"),stEl=document.getElementById("matchSummaryStatusFilter"),togEl=document.getElementById("matchShowRejectedToggle"),emptyEl=document.getElementById("matchSummaryEmptyFilterRow");var q=(qEl?qEl.value:"").toLowerCase().trim(),st=stEl?stEl.value:"all";var stList=(st&&st!=="all")?st.split("|"):[];var isRejStatus=stList.some(function(v){return v==="status:Rejected"||v==="status:Disqualified";});if(togEl){if(source==="status"){togEl.checked=isRejStatus;}else if(source==="toggle"){if(!togEl.checked&&isRejStatus){if(typeof dropRejectedMatchStatuses==="function")dropRejectedMatchStatuses();st=stEl?stEl.value:"all";stList=(st&&st!=="all")?st.split("|"):[];isRejStatus=false;}}else if(isRejStatus&&!togEl.checked){togEl.checked=true;}}var showRej=Boolean(togEl&&togEl.checked),shown=0;document.querySelectorAll(".match-summary-row").forEach(function(tr){var isRej=tr.getAttribute("data-rejected")==="1";var blob=tr.getAttribute("data-search")||"";var okRej=(showRej||!isRej);var okSt=(stList.length===0||stList.some(function(v){var i=v.indexOf(":");return i>0&&(tr.getAttribute("data-"+v.slice(0,i))||"")===v.slice(i+1);}));var okQ=(!q||blob.indexOf(q)>=0);var show=(okRej&&okSt&&okQ);tr.style.display=show?"":"none";if(show)shown++;});if(emptyEl)emptyEl.style.display=(shown===0)?"":"none";syncProceedAssessmentState();}function syncProceedAssessmentState(){var all=Array.from(document.querySelectorAll(".match-shortlist-cb")),checked=all.filter(function(cb){return cb.checked;}),master=document.getElementById("selectAllMatchShortlisted"),btn=document.getElementById("proceedAssessmentBtn"),err=document.getElementById("proceedSelectionError");if(master){master.disabled=(all.length===0);master.checked=(all.length>0&&checked.length===all.length);master.indeterminate=(checked.length>0&&checked.length<all.length);}if(btn){var ok=checked.length>0;btn.disabled=!ok;if(ok){btn.removeAttribute("aria-disabled");btn.style.opacity="";btn.style.cursor="";btn.removeAttribute("title");}else{btn.setAttribute("aria-disabled","true");btn.style.opacity="0.5";btn.style.cursor="not-allowed";btn.setAttribute("title","Select at least one Resume Shortlisted candidate to proceed");}}if(err&&checked.length>0)err.style.display="none";}function submitProceedToAssessment(){var checked=Array.from(document.querySelectorAll(".match-shortlist-cb:checked")),err=document.getElementById("proceedSelectionError"),wrap=document.getElementById("proceedAssessmentIdsWrap"),f=document.getElementById("proceedAssessmentForm");if(!checked.length){if(err){err.textContent="Select at least one Resume Shortlisted candidate before proceeding to Assessment.";err.style.display="block";}return;}if(!f||!wrap)return;wrap.innerHTML=checked.map(function(cb){return \'<input type="hidden" name="selected_shortlisted_ids[]" value="\'+Number(cb.value)+\'">\';}).join("");f.submit();}document.addEventListener("DOMContentLoaded",function(){filterMatchSummaryRows();});</script>';
     }
 
     echo '<div id="matchCalcInfoModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="matchCalcInfoModalTitle" onclick="if(event.target===this)closeMatchCalcInfoModal()">';
@@ -5569,7 +6987,7 @@ JS;
         . '<ul style="list-style:none;margin:0;padding-left:0;line-height:1.65">'
         . '<li style="margin-bottom:8px"><strong>1. Base Match Score Formula (0–100%):</strong> <code>Base Score = round((Matched JD Skills / Total JD Skills) &times; 100, 1)</code> comparing JD reference skills against candidate resume &amp; LinkedIn skills.</li>'
         . '<li style="margin-bottom:8px"><strong>2. Profile Verification Adjustment:</strong> <strong>0%</strong> when an exported LinkedIn PDF is attached, or <strong>&minus;5%</strong> when no LinkedIn PDF is attached.</li>'
-        . '<li><strong>3. Final Score &amp; Screening:</strong> <code>Final Score = max(0, Base Score &minus; Adjustment)</code>. Candidates scoring <strong>&gt; 50%</strong> start with <strong>Reviewed</strong> status and move to <strong>Resume Shortlisted</strong> once recruiter screening is submitted as Shortlisted.</li>'
+        . '<li><strong>3. Final Score &amp; Screening:</strong> <code>Final Score = max(0, Base Score &minus; Adjustment)</code>. Candidates scoring <strong>above 50%</strong> start with <strong>Reviewed</strong> status ('.e(match_threshold_rule_text()).') and move to <strong>Resume Shortlisted</strong> once recruiter screening is submitted as Shortlisted.</li>'
         . '</ul></div>';
     echo '<div class="modal-footer"><button type="button" class="secondary btn-sm" onclick="closeMatchCalcInfoModal()">Close</button></div>';
     echo '</div></div>';
@@ -5652,7 +7070,7 @@ function fetch_own_submitted_resumes(PDO $db, int $uid, bool $onlyEligibleForReu
             || strtolower($assStatus) === 'onboarded';
         $mScore = $row['match_score'] !== null ? (float)$row['match_score'] : null;
         $notes = (string)($row['screening_notes'] ?? '');
-        $isAutoRejected = ($mScore !== null && $mScore < 50.0) || stripos($notes, 'auto-rejected') !== false;
+        $isAutoRejected = ($mScore !== null && !match_score_passes((float)$mScore)) || stripos($notes, 'auto-rejected') !== false;
         $isRejectedAny = $isAutoRejected
             || in_array(strtolower($scrStatus), ['rejected', 'disqualified'], true)
             || strtolower($assStatus) === 'failed'
@@ -5745,7 +7163,7 @@ function fetch_resumes_database_page(PDO $db, array $u, string $search, string $
         "LOWER(TRIM(COALESCE(cer.onboarding_decision, ''))) NOT IN ('onboarded', 'rejected')",
         "LOWER(COALESCE(NULLIF(TRIM(r.screening_status), ''), 'pending')) NOT IN ('onboarded', 'rejected', 'disqualified')",
         "LOWER(COALESCE(NULLIF(TRIM(r.assessment_status), ''), 'not started')) NOT IN ('onboarded', 'failed')",
-        '(m.match_score IS NULL OR m.match_score >= 50)',
+        '(m.match_score IS NULL OR m.match_score > 50)',
         "COALESCE(r.screening_notes, '') NOT LIKE '%auto-rejected%'"];
     $params = $scopeParams;
     $roleExpr = "COALESCE(NULLIF(TRIM(j.role_or_topic), ''), 'Job Role')";
@@ -5872,7 +7290,12 @@ function insert_bulk_matched_candidate(
         $batchState['duplicates'][] = duplicate_resume_message($dupRow, $candidateName ?: $filename);
         return;
     }
-    $stmt = $db->prepare('INSERT INTO candidate_resumes (source_material_id,uploaded_by_user_id,candidate_name,candidate_email,candidate_phone,filename,resume_file_path,resume_text,linkedin_url,linkedin_filename,linkedin_file_path,linkedin_text,linkedin_extracted,is_bulk_upload,screening_status,assessment_status,is_deleted_from_match) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1,\'Pending\',\'Pending\',0)');
+    // FILE-03: no name found => "Name not found", flagged for the recruiter. FILE-06: stored text capped at 200 KB.
+    $nameMissing = trim((string)$candidateName) === '' || strcasecmp(trim((string)$candidateName), CANDIDATE_NAME_NOT_FOUND) === 0;
+    if ($nameMissing) $candidateName = CANDIDATE_NAME_NOT_FOUND;
+    $resumeText = (string)cap_resume_text($resumeText);
+    $linkedinText = cap_resume_text($linkedinText);
+    $stmt = $db->prepare('INSERT INTO candidate_resumes (source_material_id,uploaded_by_user_id,candidate_name,candidate_email,candidate_phone,filename,resume_file_path,resume_text,linkedin_url,linkedin_filename,linkedin_file_path,linkedin_text,linkedin_extracted,is_bulk_upload,screening_status,assessment_status,is_deleted_from_match,name_needs_review) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1,\'Pending\',\'Pending\',0,?)');
     $stmt->execute([
         $sourceId,
         $userId,
@@ -5887,6 +7310,7 @@ function insert_bulk_matched_candidate(
         $storedLinkedinPath,
         $linkedinText,
         $linkedinExtractedJson,
+        $nameMissing ? 1 : 0,
     ]);
     $newResumeId = (int)$db->lastInsertId();
     $_SESSION['resume_id'] = $newResumeId;
@@ -5980,7 +7404,7 @@ if (current_user() && $action !== 'logout') {
     $isAuthPost = ($_SERVER['REQUEST_METHOD'] === 'POST' && in_array((string)($_POST['_action'] ?? ''), ['login', 'register'], true));
     if (!$isAuthPost) {
         $lastAct = (int)($_SESSION['last_activity'] ?? time());
-        if ((time() - $lastAct) > SESSION_IDLE_TIMEOUT) {
+        if ((time() - $lastAct) > SESSION_IDLE_TIMEOUT && $action !== 'candidate-assessment') {
             $_SESSION = [];
             session_destroy();
             session_start();
@@ -6029,6 +7453,82 @@ if (current_user() && $action !== 'logout') {
     }
 }
 
+// FILE-05: a POST over post_max_size has no fields (so no CSRF token): say the file is too large instead.
+if (post_body_too_large()) {
+    $tooBigMsg = upload_too_large_message();
+    if (str_contains((string)($_SERVER['HTTP_ACCEPT'] ?? ''), 'application/json') || strtolower((string)($_SERVER['HTTP_X_REQUESTED_WITH'] ?? '')) === 'xmlhttprequest') {
+        json_response(['ok' => false, 'too_large' => true, 'message' => $tooBigMsg], 413);
+    }
+    $_SESSION['_flash'] = ['type' => 'error', 'message' => $tooBigMsg];
+    $tooBigBack = route_url(in_array($action, $publicActions, true) || current_user() ? $action : 'login');
+    $tooBigRef = (string)($_SERVER['HTTP_REFERER'] ?? '');
+    $tooBigRefPath = (string)(parse_url($tooBigRef, PHP_URL_PATH) ?? '');
+    if ($tooBigRef !== '' && (string)parse_url($tooBigRef, PHP_URL_HOST) === (string)parse_url('http://' . ($_SERVER['HTTP_HOST'] ?? ''), PHP_URL_HOST) && str_starts_with($tooBigRefPath, app_base_path() . '/')) {
+        $tooBigQuery = (string)(parse_url($tooBigRef, PHP_URL_QUERY) ?? '');
+        $tooBigBack = $tooBigRefPath . ($tooBigQuery !== '' ? '?' . $tooBigQuery : '');
+    }
+    header('Location: ' . $tooBigBack, true, 303);
+    exit;
+}
+
+// CONC-12: a session from before the last password change / reset, role change or deactivation is signed out.
+if (current_user() && !in_array($action, ['logout', 'candidate-assessment'], true) && !in_array((string)($_POST['_action'] ?? ''), ['login', 'register'], true)) {
+    $svCurrent = false;
+    try {
+        $svVerStmt = db()->prepare('SELECT session_version FROM users WHERE id=? LIMIT 1');
+        $svVerStmt->execute([(int)current_user()['id']]);
+        $svCurrent = $svVerStmt->fetchColumn();
+    } catch (Throwable $ignored) {
+        $svCurrent = false;
+    }
+    if ($svCurrent !== false && $svCurrent !== null && (int)$svCurrent !== (int)($_SESSION['session_version'] ?? 0)) {
+        $_SESSION = [];
+        session_destroy();
+        session_start();
+        $_SESSION['_flash'] = ['type' => 'error', 'message' => 'Your session ended; sign in again.'];
+        if (str_contains((string)($_SERVER['HTTP_ACCEPT'] ?? ''), 'application/json')) {
+            json_response(['ok' => false, 'session_expired' => true, 'message' => 'Your session ended; sign in again.'], 401);
+        }
+        header('Location: ' . route_url('login'));
+        exit;
+    }
+}
+
+// CONC-13: keep-alive ping from the page while the user is active (last_activity was refreshed above).
+if ($action === 'keep-alive') {
+    if (!current_user()) {
+        json_response(['ok' => false, 'session_expired' => true], 401);
+    }
+    json_response(['ok' => true, 'idle_timeout' => SESSION_IDLE_TIMEOUT]);
+}
+
+// CAND-05: candidates only use candidate pages and actions; staff do not land on candidate-only pages.
+if (current_user() && $action !== 'logout') {
+    $gateRole = (string)(current_user()['role'] ?? '');
+    $gateIsPost = $_SERVER['REQUEST_METHOD'] === 'POST';
+    if ($gateRole === 'candidate') {
+        $gateAllowed = candidate_allowed_actions();
+        $gatePostAction = (string)($_POST['_action'] ?? '');
+        // open-report and resend-verification always redirect, so they are fine from any page (the report itself is access-checked).
+        $gateOk = ($gateIsPost && in_array($gatePostAction, ['open-report', 'resend-verification'], true))
+            || (in_array($action, $gateAllowed['get'], true)
+                && (!$gateIsPost || $action === 'candidate-assessment' || $gatePostAction === '' || in_array($gatePostAction, $gateAllowed['post'], true)));
+        if (!$gateOk) {
+            if ($gateIsPost) {
+                if (str_contains((string)($_SERVER['HTTP_ACCEPT'] ?? ''), 'application/json')) {
+                    json_response(['ok' => false, 'message' => 'This action is not available for candidate accounts.'], 403);
+                }
+                http_response_code(403);
+                exit('This action is not available for candidate accounts.');
+            }
+            header('Location: ' . route_url('candidate-dashboard'));
+            exit;
+        }
+    } elseif (!$gateIsPost && in_array($action, ['candidate-dashboard', 'candidate-assessments'], true)) {
+        header('Location: ' . route_url($gateRole === 'admin' ? 'admin-dashboard' : 'dashboard'));
+        exit;
+    }
+}
 if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($action !== 'candidate-assessment')) {
     csrf_verify();
 }
@@ -6041,6 +7541,31 @@ if ($action === 'logout') {
 
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     $postAction = (string)($_POST['_action'] ?? '');
+    // ADM-05: any staff action that turns a job Filled, or back to Open from Closed / Filled, notifies the Admins once.
+    $jobWatchId = (int)($_POST['source_material_id'] ?? 0);
+    if ($jobWatchId > 0 && $postAction !== '' && in_array((string)(current_user()['role'] ?? ''), ['admin', 'account_manager', 'recruiter', 'hr'], true)) {
+        try {
+            $jwSt = db()->prepare("SELECT COALESCE(NULLIF(job_status,''),'Open') FROM jd_uploads WHERE id=?");
+            $jwSt->execute([$jobWatchId]);
+            $jobWatchOld = $jwSt->fetchColumn();
+            if ($jobWatchOld !== false) {
+                register_shutdown_function(static function () use ($jobWatchId, $jobWatchOld): void {
+                    try {
+                        $st = db()->prepare("SELECT COALESCE(NULLIF(job_status,''),'Open') FROM jd_uploads WHERE id=?");
+                        $st->execute([$jobWatchId]);
+                        $now = $st->fetchColumn();
+                        if ($now !== false && strcasecmp((string)$now, (string)$jobWatchOld) !== 0) {
+                            notify_admins_job_status(db(), $jobWatchId, (string)$jobWatchOld, (string)$now);
+                        }
+                    } catch (Throwable $e) {
+                        error_log('Hirenza job status watch failed: ' . $e->getMessage());
+                    }
+                });
+            }
+        } catch (Throwable $e) {
+            error_log('Hirenza job status watch failed: ' . $e->getMessage());
+        }
+    }
     if (in_array($postAction, ['am-onboarding-decision','save-interview-schedule','open-onboarding-feedback','save-onboarding-feedback'], true)) {
         require_account_manager_operations();
     } elseif (in_array($postAction, ['process-ingestion','generate-jd-screening-questions','detect-jd-client','add-jd-client','proceed-to-assign-step','close-new-opportunity','save-source','upload-source','save-skill-matrix','save-template','delete-template','select-template','assign-job','unassign-job','extend-assignment-deadline','toggle-jd-status','edit-jd-role'], true)) {
@@ -6053,6 +7578,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $decision = strtolower(trim((string)($_POST['screening_decision'] ?? '')));
         $rawChecks = (array)($_POST['screening_checks'] ?? []);
         $recruiterNotes = trim((string)($_POST['recruiter_notes'] ?? ''));
+        // CONC-08: one screening decision / link creation at a time per candidate; everything below reads fresh data.
+        fixf_resume_lock(db(), $resumeId);
         $rStmt = db()->prepare('SELECT r.*, (SELECT match_score FROM job_match_results WHERE candidate_resume_id=r.id ORDER BY id DESC LIMIT 1) AS latest_score, inv.id AS inv_id, inv.status AS inv_status, inv.evaluation_report_id AS eval_report_id, rep.is_selected AS eval_is_selected, rep.is_onboarded AS eval_is_onboarded, rep.onboarding_decision AS eval_onboarding_decision FROM candidate_resumes r LEFT JOIN assessment_invitations inv ON inv.id = (SELECT MAX(id) FROM assessment_invitations WHERE candidate_resume_id=r.id) LEFT JOIN candidate_evaluation_reports rep ON rep.id = inv.evaluation_report_id WHERE r.id=? LIMIT 1');
         $rStmt->execute([$resumeId]);
         $rRow = $rStmt->fetch();
@@ -6121,10 +7648,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $_SESSION['_flash'] = ['type' => 'error', 'message' => 'Invalid candidate screening submission.'];
         } elseif ($isLockedCandidate) {
             $_SESSION['_flash'] = ['type' => 'error', 'message' => 'Screening is locked because this candidate\'s assessment is already created, submitted, or evaluated.'];
+        } elseif (($fxScrConflict = fixf_version_conflict(db(), 'candidate_resumes', $resumeId, $_POST['row_version'] ?? null)) !== '') {
+            // CONC-08: the page was loaded before someone else changed this candidate; nothing is overwritten.
+            $_SESSION['_flash'] = ['type' => 'error', 'message' => $fxScrConflict];
         } elseif ($scrDetailErr !== '') {
             $_SESSION['_flash'] = ['type' => 'error', 'message' => $scrDetailErr];
         } elseif ($lowScoreShortlist) {
-            $_SESSION['_flash'] = ['type' => 'error', 'message' => 'Candidates at or below 50% cannot be shortlisted.'];
+            $_SESSION['_flash'] = ['type' => 'error', 'message' => match_threshold_rule_text()];
         } else {
             if ($scrDetailVals !== null) {
                 db()->prepare('UPDATE candidate_resumes SET screening_ctc=?, screening_expected_ctc=?, screening_notice_period=?, screening_location=?, screening_country=?, screening_state=?, screening_city=?, screening_shift_timings=? WHERE id=?')
@@ -6140,8 +7670,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
                 $notes = function_exists('mb_substr') ? mb_substr($notes, 0, 500, 'UTF-8') : substr($notes, 0, 500);
                 $checksJson = json_encode(array_values($checkedKeys));
-                db()->prepare("UPDATE candidate_resumes SET screening_status='Resume Shortlisted', screening_notes=?, screening_checks=?, status_updated_at=NOW(), status_updated_by=? WHERE id=?")
+                db()->prepare("UPDATE candidate_resumes SET screening_status='Resume Shortlisted', screening_notes=?, screening_checks=?, status_updated_at=NOW(), status_updated_by=?, disqualified_at=NULL, disqualified_by=NULL, disq_prev_status=NULL WHERE id=?")
                     ->execute([$notes, $checksJson, (int)current_user()['id'], $resumeId]);
+                fixf_bump_version(db(), 'candidate_resumes', $resumeId);
                 $_SESSION['resume_id'] = $resumeId;
                 $_SESSION['candidate_name'] = $candName;
                 $_SESSION['match_upload_gate'] = [
@@ -6163,8 +7694,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
                 $notes = function_exists('mb_substr') ? mb_substr($notes, 0, 500, 'UTF-8') : substr($notes, 0, 500);
                 $checksJson = json_encode(array_values($checkedKeys));
-                db()->prepare("UPDATE candidate_resumes SET screening_status='Rejected', screening_notes=?, screening_checks=?, status_updated_at=NOW(), status_updated_by=? WHERE id=?")
-                    ->execute([$notes, $checksJson, (int)current_user()['id'], $resumeId]);
+                // REC-08: remember when and from which status the candidate was disqualified (Closed Candidates, reinstate).
+                $fxDisqPrev = trim((string)($rRow['screening_status'] ?? ''));
+                $fxDisqPrev = in_array($fxDisqPrev, ['', 'Rejected'], true) ? null : substr($fxDisqPrev, 0, 60);
+                db()->prepare("UPDATE candidate_resumes SET screening_status='Rejected', screening_notes=?, screening_checks=?, status_updated_at=NOW(), status_updated_by=?, disqualified_at=NOW(), disqualified_by=?, disq_prev_status=COALESCE(?, disq_prev_status) WHERE id=?")
+                    ->execute([$notes, $checksJson, (int)current_user()['id'], (int)current_user()['id'], $fxDisqPrev, $resumeId]);
+                fixf_bump_version(db(), 'candidate_resumes', $resumeId);
+                record_audit('candidate_disqualified', 'candidate_resume', $resumeId, ['previous' => $fxDisqPrev ?? '—', 'notes' => $recruiterNotes]);
                 if (!empty($_SESSION['selected_assessment_resume_ids']) && is_array($_SESSION['selected_assessment_resume_ids'])) {
                     $_SESSION['selected_assessment_resume_ids'] = array_values(array_filter(
                         array_map('intval', $_SESSION['selected_assessment_resume_ids']),
@@ -6572,6 +8108,23 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         json_response(['ok' => $saved !== '', 'client_name' => $saved, 'clients' => jd_client_options()]);
     } elseif ($postAction === 'process-ingestion') {
         require_opportunity_manager_operations();
+        // CONC-09: one-time form token. A repeated submit of the same form (double click) creates no second job.
+        $fxFormToken = preg_match('/^[a-f0-9]{32}$/', (string)($_POST['form_token'] ?? '')) ? (string)$_POST['form_token'] : '';
+        if ($fxFormToken !== '') {
+            $fxTokIns = db()->prepare("INSERT IGNORE INTO form_submissions (token, user_id, action) VALUES (?,?,'process-ingestion')");
+            $fxTokIns->execute([$fxFormToken, (int)current_user()['id']]);
+            if ($fxTokIns->rowCount() === 0) {
+                $fxTokPrev = db()->prepare('SELECT f.result_id, j.job_ref_code FROM form_submissions f LEFT JOIN jd_uploads j ON j.id=f.result_id WHERE f.token=?');
+                $fxTokPrev->execute([$fxFormToken]);
+                $fxTokRow = $fxTokPrev->fetch() ?: [];
+                $_SESSION['_flash'] = ['type' => 'info', 'message' => !empty($fxTokRow['result_id']) ? 'This job was already created (Ref ID: ' . ($fxTokRow['job_ref_code'] ?: $fxTokRow['result_id']) . '). The repeated submit was ignored.' : 'This form was already submitted. The repeated submit was ignored.'];
+                header('Location: ' . route_url($action === 'source' ? 'source' : 'opportunities'));
+                exit;
+            }
+            if (random_int(1, 50) === 1) {
+                db()->exec('DELETE FROM form_submissions WHERE created_at < NOW() - INTERVAL 7 DAY');
+            }
+        }
         $role = trim((string)($_POST['role_or_source'] ?? ''));
         $pastedJdText = trim((string)($_POST['jd_text'] ?? ''));
         $priority = trim((string)($_POST['priority'] ?? ''));
@@ -6755,10 +8308,17 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'message' => 'Job description uploaded (' . $refLabel . count($selectedScreenItems) . ' screening checklist question(s) saved). Select a Role Template and assign it in Assign Jobs below.',
                 ];
                 $_SESSION['active_template_id'] = 0;
+                if ($fxFormToken !== '') {
+                    db()->prepare('UPDATE form_submissions SET result_id=? WHERE token=?')->execute([(int)$lastSourceId, $fxFormToken]);
+                }
                 $destOpp = ($action === 'source') ? 'source' : 'opportunities';
                 header('Location: ' . route_url($destOpp));
                 exit;
             }
+        }
+        if (!empty($fxFormToken)) {
+            // The submit failed validation: free the token so the corrected form can be sent again.
+            db()->prepare('DELETE FROM form_submissions WHERE token=? AND result_id IS NULL')->execute([$fxFormToken]);
         }
     } elseif (in_array($postAction, ['admin-user-create', 'admin-user-role', 'admin-user-active', 'admin-user-reset-password'], true)) {
         require_admin_operations();
@@ -6804,7 +8364,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     record_audit('user_created', 'user', $newId, ['role' => $nuRole]);
                     $sent = $mailTempPassword($nuEmail, $nuName, $roleLabels[$nuRole], $temp, 'An Admin created a Hirenza account for you. Sign in with the temporary password below; you will be asked to set a new password.', 'Account Created');
                     $umFlash = $sent
-                        ? ['type' => 'success', 'message' => "User {$nuName} created as {$roleLabels[$nuRole]}. A temporary password was emailed."]
+                        ? ['type' => 'success', 'message' => "User {$nuName} created as {$roleLabels[$nuRole]}. A temporary password was emailed to {$nuEmail}."]
                         : ['type' => 'info', 'message' => "User {$nuName} created as {$roleLabels[$nuRole]}, but the email could not be sent. Share this temporary password securely (shown only once): {$temp}"];
                 }
             }
@@ -6826,7 +8386,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } else {
                 db()->prepare('UPDATE users SET role=? WHERE id=?')->execute([$newRole, (int)$target['id']]);
                 record_audit('user_role_changed', 'user', (int)$target['id'], ['from' => $oldRole, 'to' => $newRole]);
-                $umFlash = ['type' => 'success', 'message' => ((string)$target['full_name'] ?: 'User') . " is now {$roleLabels[$newRole]}. The change applies on their next page load."];
+                bump_session_version(db(), (int)$target['id']);
+                $umFlash = ['type' => 'success', 'message' => ((string)$target['full_name'] ?: 'User') . " is now {$roleLabels[$newRole]}. Their open sessions were signed out; they sign in again to continue."];
             }
         } elseif ($postAction === 'admin-user-active') {
             $makeActive = (string)($_POST['active'] ?? '') === '1' ? 1 : 0;
@@ -6835,6 +8396,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } else {
                 db()->prepare('UPDATE users SET is_active=? WHERE id=?')->execute([$makeActive, (int)$target['id']]);
                 record_audit($makeActive ? 'user_activated' : 'user_deactivated', 'user', (int)$target['id'], ['role' => (string)$target['role']]);
+                bump_session_version(db(), (int)$target['id']);
                 $umFlash = ['type' => 'success', 'message' => ((string)$target['full_name'] ?: 'User') . ($makeActive ? ' activated.' : ' deactivated. They are signed out on their next request; their past work is kept.')];
             }
         } elseif ($postAction === 'admin-user-reset-password') {
@@ -6844,9 +8406,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $temp = generate_temp_password();
                 db()->prepare('UPDATE users SET hashed_password=?, must_reset_password=1 WHERE id=?')->execute([password_hash($temp, PASSWORD_BCRYPT), (int)$target['id']]);
                 record_audit('user_password_reset', 'user', (int)$target['id']);
+                $newSv = bump_session_version(db(), (int)$target['id']);
+                if ((int)$target['id'] === $meId) {
+                    $_SESSION['session_version'] = $newSv;
+                }
                 $sent = $mailTempPassword((string)$target['email'], (string)$target['full_name'], $roleLabels[(string)$target['role']] ?? role_display_label((string)$target['role']), $temp, 'An Admin reset your Hirenza password. Sign in with the temporary password below; you will be asked to set a new password.', 'Password Reset');
                 $umFlash = $sent
-                    ? ['type' => 'success', 'message' => 'Password reset. A temporary password was emailed to ' . ((string)$target['full_name'] ?: 'the user') . '.']
+                    ? ['type' => 'success', 'message' => 'Password reset. A temporary password was emailed to ' . ((string)$target['full_name'] ?: 'the user') . ' (' . (string)$target['email'] . ').']
                     : ['type' => 'info', 'message' => 'Password reset, but the email could not be sent. Share this temporary password securely (shown only once): ' . $temp];
             }
         }
@@ -6871,7 +8437,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $sort = (int)db()->query('SELECT COALESCE(MAX(sort_order),0) FROM clients')->fetchColumn() + 1;
                     db()->prepare('INSERT INTO clients (name, interviews_required, notify_candidates, is_active, sort_order) VALUES (?,?,?,1,?)')->execute([$cName, $cReq, $cNotify, $sort]);
                     record_audit('client_created', 'client', (int)db()->lastInsertId(), ['name' => $cName, 'interviews_required' => $cReq, 'notify_candidates' => $cNotify]);
-                    $cmFlash = ['type' => 'success', 'message' => "Client {$cName} added (client interviews required: " . ($cReq ? 'Yes' : 'No') . ').'];
+                    $cmFlash = ['type' => 'success', 'message' => "Client {$cName} added (client interviews required: " . ($cReq ? 'Yes' : 'No') . '; email candidates about interviews: ' . ($cNotify ? 'Yes' : 'No') . ').'];
                 }
             }
         } else {
@@ -6894,6 +8460,149 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $_SESSION['_flash'] = $cmFlash;
         header('Location: ' . route_url('client-master'));
         exit;
+    } elseif ($postAction === 'admin-master-list') {
+        // BA-G2: add / rename / deactivate / reactivate / delete master-list values (Admin only, audited).
+        require_admin_operations();
+        $mlKey = (string)($_POST['list'] ?? '');
+        $mlCat = master_list_catalog();
+        $mlCfg = $mlCat[$mlKey] ?? null;
+        $mlOp = (string)($_POST['op'] ?? '');
+        $mlVal = trim((string)preg_replace('/\s+/u', ' ', (string)($_POST['value'] ?? '')));
+        $mlId = (int)($_POST['id'] ?? 0);
+        $mlFlash = ['type' => 'error', 'message' => 'Invalid request.'];
+        $mlDb = db();
+        if (!$mlCfg || !in_array($mlOp, ['add', 'rename', 'toggle', 'delete'], true)) {
+            $mlKey = '';
+        } elseif ($mlKey === 'location') {
+            $locSt = $mlDb->prepare("SELECT * FROM location_master WHERE id=? AND city<>''");
+            $locSt->execute([$mlId]);
+            $loc = $locSt->fetch() ?: null;
+            if ($mlOp === 'add') {
+                [$aCountry, $aState] = array_pad(explode('|', (string)($_POST['state_key'] ?? ''), 2), 2, '');
+                $stChk = $mlDb->prepare("SELECT sort_order FROM location_master WHERE country=? AND state=? AND city='' LIMIT 1");
+                $stChk->execute([$aCountry, $aState]);
+                $stSort = $stChk->fetchColumn();
+                if ($aState === '' || $stSort === false) {
+                    $mlFlash['message'] = 'Choose the country and state for the new city.';
+                } elseif (($err = master_value_error($mlVal, $mlCfg)) !== '') {
+                    $mlFlash['message'] = $err;
+                } else {
+                    $dup = $mlDb->prepare('SELECT id FROM location_master WHERE country=? AND state=? AND LOWER(city)=LOWER(?) LIMIT 1');
+                    $dup->execute([$aCountry, $aState, $mlVal]);
+                    if ($dup->fetchColumn()) {
+                        $mlFlash['message'] = "{$mlVal} is already in {$aState}, {$aCountry}.";
+                    } else {
+                        $mlDb->prepare('INSERT INTO location_master (country, state, city, sort_order, is_active) VALUES (?,?,?,?,1)')->execute([$aCountry, $aState, $mlVal, (int)$stSort]);
+                        record_audit('master_value_added', 'master_list', (int)$mlDb->lastInsertId(), ['list' => $mlCfg['label'], 'value' => "{$mlVal}, {$aState}, {$aCountry}"]);
+                        $mlFlash = ['type' => 'success', 'message' => "City {$mlVal} added to {$aState}, {$aCountry}."];
+                    }
+                }
+            } elseif (!$loc) {
+                $mlFlash['message'] = 'City not found.';
+            } elseif ($mlOp === 'rename') {
+                if (($err = master_value_error($mlVal, $mlCfg)) !== '') {
+                    $mlFlash['message'] = $err;
+                } elseif ($mlVal === (string)$loc['city']) {
+                    $mlFlash = ['type' => 'info', 'message' => 'No change.'];
+                } else {
+                    $dup = $mlDb->prepare('SELECT id FROM location_master WHERE country=? AND state=? AND LOWER(city)=LOWER(?) AND id<>? LIMIT 1');
+                    $dup->execute([$loc['country'], $loc['state'], $mlVal, $mlId]);
+                    if ($dup->fetchColumn()) {
+                        $mlFlash['message'] = "{$mlVal} is already in {$loc['state']}, {$loc['country']}.";
+                    } else {
+                        $mlDb->beginTransaction();
+                        $mlDb->prepare('UPDATE location_master SET city=? WHERE id=?')->execute([$mlVal, $mlId]);
+                        $upd = $mlDb->prepare("UPDATE candidate_resumes SET screening_city=?, screening_location=CONCAT_WS(', ', ?, NULLIF(screening_state,''), NULLIF(screening_country,'')) WHERE screening_country=? AND screening_state=? AND screening_city=?");
+                        $upd->execute([$mlVal, $mlVal, $loc['country'], $loc['state'], $loc['city']]);
+                        $moved = $upd->rowCount();
+                        $mlDb->commit();
+                        record_audit('master_value_renamed', 'master_list', $mlId, ['list' => $mlCfg['label'], 'from' => (string)$loc['city'], 'to' => $mlVal, 'state' => (string)$loc['state'], 'records_updated' => $moved]);
+                        $mlFlash = ['type' => 'success', 'message' => "City {$loc['city']} renamed to {$mlVal}" . ($moved ? "; {$moved} candidate record(s) updated." : '.')];
+                    }
+                }
+            } elseif ($mlOp === 'toggle') {
+                $next = (int)$loc['is_active'] === 1 ? 0 : 1;
+                $mlDb->prepare('UPDATE location_master SET is_active=? WHERE id=?')->execute([$next, $mlId]);
+                record_audit($next ? 'master_value_reactivated' : 'master_value_deactivated', 'master_list', $mlId, ['list' => $mlCfg['label'], 'value' => "{$loc['city']}, {$loc['state']}, {$loc['country']}"]);
+                $mlFlash = ['type' => 'success', 'message' => "City {$loc['city']} " . ($next ? 'reactivated.' : 'deactivated. It is no longer offered for new choices; existing records keep it.')];
+            } else {
+                $used = master_city_usage($mlDb, $loc);
+                if ($used > 0) {
+                    $mlFlash['message'] = "{$loc['city']} is used by {$used} candidate record(s) and cannot be deleted. Deactivate it instead.";
+                } else {
+                    $mlDb->prepare('DELETE FROM location_master WHERE id=?')->execute([$mlId]);
+                    record_audit('master_value_deleted', 'master_list', $mlId, ['list' => $mlCfg['label'], 'value' => "{$loc['city']}, {$loc['state']}, {$loc['country']}"]);
+                    $mlFlash = ['type' => 'success', 'message' => "City {$loc['city']} deleted."];
+                }
+            }
+        } else {
+            $rowSt = $mlDb->prepare('SELECT * FROM jd_parameters_data WHERE id=? AND category=?');
+            $rowSt->execute([$mlId, $mlKey]);
+            $mRow = $rowSt->fetch() ?: null;
+            $dupSt = $mlDb->prepare('SELECT id FROM jd_parameters_data WHERE category=? AND LOWER(value)=LOWER(?) AND id<>? LIMIT 1');
+            if ($mlOp === 'add') {
+                $dupSt->execute([$mlKey, $mlVal, 0]);
+                if (($err = master_value_error($mlVal, $mlCfg)) !== '') {
+                    $mlFlash['message'] = $err;
+                } elseif ($dupSt->fetchColumn()) {
+                    $mlFlash['message'] = "{$mlVal} is already in {$mlCfg['label']}.";
+                } else {
+                    $sort = $mlDb->prepare('SELECT COALESCE(MAX(sort_order),0)+1 FROM jd_parameters_data WHERE category=?');
+                    $sort->execute([$mlKey]);
+                    $mlDb->prepare('INSERT INTO jd_parameters_data (category, label, value, sort_order, is_active) VALUES (?,?,?,?,1)')->execute([$mlKey, $mlVal, $mlVal, (int)$sort->fetchColumn()]);
+                    record_audit('master_value_added', 'master_list', (int)$mlDb->lastInsertId(), ['list' => $mlCfg['label'], 'value' => $mlVal]);
+                    $mlFlash = ['type' => 'success', 'message' => "{$mlVal} added to {$mlCfg['label']}."];
+                }
+            } elseif (!$mRow) {
+                $mlFlash['message'] = 'Value not found.';
+            } elseif ($mlOp === 'rename') {
+                $dupSt->execute([$mlKey, $mlVal, $mlId]);
+                if (($err = master_value_error($mlVal, $mlCfg)) !== '') {
+                    $mlFlash['message'] = $err;
+                } elseif ($mlVal === (string)$mRow['value']) {
+                    $mlFlash = ['type' => 'info', 'message' => 'No change.'];
+                } elseif ($dupSt->fetchColumn()) {
+                    $mlFlash['message'] = "{$mlVal} is already in {$mlCfg['label']}.";
+                } else {
+                    // Records that use the old wording are moved to the new wording, so they stay valid.
+                    $mlDb->beginTransaction();
+                    $mlDb->prepare('UPDATE jd_parameters_data SET value=?, label=? WHERE id=?')->execute([$mlVal, $mlVal, $mlId]);
+                    $moved = 0;
+                    foreach ($mlCfg['uses'] as [$table, $col, $cond]) {
+                        $alias = trim(explode(' ', $table)[1] ?? 'x');
+                        $upd = $mlDb->prepare("UPDATE {$table} SET {$alias}.{$col}=? WHERE {$alias}.{$col}=?" . ($cond !== '' ? " AND {$cond}" : ''));
+                        $upd->execute([$mlVal, (string)$mRow['value']]);
+                        $moved += $upd->rowCount();
+                    }
+                    $mlDb->commit();
+                    record_audit('master_value_renamed', 'master_list', $mlId, ['list' => $mlCfg['label'], 'from' => (string)$mRow['value'], 'to' => $mlVal, 'records_updated' => $moved]);
+                    $mlFlash = ['type' => 'success', 'message' => "{$mRow['value']} renamed to {$mlVal}" . ($moved ? "; {$moved} record(s) updated." : '.')];
+                }
+            } elseif ($mlOp === 'toggle') {
+                $next = (int)$mRow['is_active'] === 1 ? 0 : 1;
+                $activeLeft = $mlDb->prepare('SELECT COUNT(*) FROM jd_parameters_data WHERE category=? AND is_active=1 AND id<>?');
+                $activeLeft->execute([$mlKey, $mlId]);
+                if (!$next && (int)$activeLeft->fetchColumn() === 0) {
+                    $mlFlash['message'] = "{$mRow['value']} is the last active value in {$mlCfg['label']} and cannot be deactivated.";
+                } else {
+                    $mlDb->prepare('UPDATE jd_parameters_data SET is_active=? WHERE id=?')->execute([$next, $mlId]);
+                    record_audit($next ? 'master_value_reactivated' : 'master_value_deactivated', 'master_list', $mlId, ['list' => $mlCfg['label'], 'value' => (string)$mRow['value']]);
+                    $mlFlash = ['type' => 'success', 'message' => "{$mRow['value']} " . ($next ? 'reactivated.' : 'deactivated. It is no longer offered for new choices; existing records keep it.')];
+                }
+            } else {
+                $used = master_value_usage($mlDb, $mlKey, (string)$mRow['value']);
+                if ($used > 0) {
+                    $mlFlash['message'] = "{$mRow['value']} is used by {$used} record(s) and cannot be deleted. Deactivate it instead.";
+                } else {
+                    $mlDb->prepare('DELETE FROM jd_parameters_data WHERE id=?')->execute([$mlId]);
+                    record_audit('master_value_deleted', 'master_list', $mlId, ['list' => $mlCfg['label'], 'value' => (string)$mRow['value']]);
+                    $mlFlash = ['type' => 'success', 'message' => "{$mRow['value']} deleted from {$mlCfg['label']}."];
+                }
+            }
+        }
+        $_SESSION['_flash'] = $mlFlash;
+        header('Location: ' . route_url('master-lists', $mlKey !== '' ? ['list' => $mlKey] : []));
+        exit;
     } elseif ($postAction === 'admin-remove-interview-level') {
         // BA-Q7: Admin soft-deletes an interview level added by mistake (audited; the row is kept).
         require_admin_operations();
@@ -6915,8 +8624,39 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } else {
             $rmReason = function_exists('mb_substr') ? mb_substr($rmReason, 0, 255, 'UTF-8') : substr($rmReason, 0, 255);
             $old = $rmLevels[$rmLevel];
-            db()->prepare('UPDATE candidate_interviews SET removed_at=NOW(), removed_by_user_id=?, removed_reason=? WHERE report_id=? AND level=? AND removed_at IS NULL')
-                ->execute([(int)current_user()['id'], $rmReason, $rmId, $rmLevel]);
+            // CONC-07: lock the report row, re-check the level on fresh data, remove it and bump the version in one
+            // transaction; notify only after the commit. An AM form opened before the removal is then refused.
+            $rmPdo = db();
+            $rmOkNow = false;
+            $rmConf = '';
+            $rmWhyNow = '';
+            $rmPdo->beginTransaction();
+            try {
+                $rmConf = fixf_version_conflict($rmPdo, 'candidate_evaluation_reports', $rmId, $_POST['row_version'] ?? null);
+                $rmFresh = $rmPdo->prepare('SELECT id, is_onboarded, onboarding_decision, offer_status FROM candidate_evaluation_reports WHERE id=?');
+                $rmFresh->execute([$rmId]);
+                $rmFreshRow = $rmFresh->fetch() ?: [];
+                $rmNowLv = load_report_interviews($rmPdo, [$rmId])[$rmId] ?? [];
+                $rmOkNow = $rmConf === '' && $rmFreshRow && interview_removable_level($rmNowLv, $rmFreshRow, $rmWhyNow) === $rmLevel && ($rmNowLv[$rmLevel] ?? null) == $old;
+                if ($rmOkNow) {
+                    $rmPdo->prepare('UPDATE candidate_interviews SET removed_at=NOW(), removed_by_user_id=?, removed_reason=? WHERE report_id=? AND level=? AND removed_at IS NULL')
+                        ->execute([(int)current_user()['id'], $rmReason, $rmId, $rmLevel]);
+                    fixf_bump_version($rmPdo, 'candidate_evaluation_reports', $rmId);
+                    $rmPdo->commit();
+                } else {
+                    $rmPdo->rollBack();
+                }
+            } catch (Throwable $e) {
+                if ($rmPdo->inTransaction()) {
+                    $rmPdo->rollBack();
+                }
+                throw $e;
+            }
+            if (!$rmOkNow) {
+                $_SESSION['_flash'] = ['type' => 'error', 'message' => $rmConf !== '' ? $rmConf : "The {$rmLevel} interview was changed by someone else in the meantime" . ($rmWhyNow !== '' ? ' (' . rtrim($rmWhyNow, '.') . ')' : '') . '. Nothing was removed. Reload to see the latest.'];
+                header('Location: ' . route_url('reports'));
+                exit;
+            }
             record_audit('interview_level_removed', 'evaluation_report', $rmId, ['level' => $rmLevel, 'status' => $old['status'], 'date' => $old['date'], 'time' => $old['time'], 'reason' => $rmReason]);
             $rmCand = trim((string)$rmRow['candidate_name']) ?: 'Candidate';
             $rmRole = trim((string)$rmRow['role_or_topic']) ?: 'Job Role';
@@ -6941,6 +8681,47 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             ? ['type' => 'success', 'message' => "Audit log purge: {$pr['deleted']} entr" . ($pr['deleted'] === 1 ? 'y' : 'ies') . " older than {$pr['days']} days removed, more remaining — run again."]
             : ['type' => 'success', 'message' => "Audit log purge done: {$pr['deleted']} entr" . ($pr['deleted'] === 1 ? 'y' : 'ies') . " older than {$pr['days']} days removed; entries for active candidates were kept."];
         header('Location: ' . route_url('audit-log'));
+        exit;
+    } elseif ($postAction === 'reinstate-candidate') {
+        // REC-08: a disqualified candidate goes back to the status before disqualification (same access rule as reopen).
+        require_login();
+        if (!role_allows(['admin', 'recruiter', 'hr'])) {
+            http_response_code(403);
+            exit('Only Admins and Recruiters can reinstate candidates.');
+        }
+        $riId = (int)($_POST['resume_id'] ?? 0);
+        $riReason = trim((string)preg_replace('/\s+/u', ' ', (string)($_POST['reason'] ?? '')));
+        fixf_resume_lock(db(), $riId);
+        $riSt = db()->prepare('SELECT cr.id, cr.candidate_name, cr.filename, cr.screening_status, cr.screening_notes, cr.disqualified_at, cr.disq_prev_status, cr.source_material_id, j.role_or_topic, (SELECT match_score FROM job_match_results WHERE candidate_resume_id=cr.id ORDER BY id DESC LIMIT 1) AS score FROM candidate_resumes cr JOIN jd_uploads j ON j.id=cr.source_material_id WHERE cr.id=? LIMIT 1');
+        $riSt->execute([$riId]);
+        $riRow = $riSt->fetch();
+        if (!$riRow || (!role_allows(['admin']) && !user_can_access_source(db(), (int)$riRow['source_material_id']))) {
+            $_SESSION['_flash'] = ['type' => 'error', 'message' => 'Candidate not found or access denied.'];
+        } elseif ((string)$riRow['screening_status'] !== 'Rejected' || empty($riRow['disqualified_at'])) {
+            $_SESSION['_flash'] = ['type' => 'error', 'message' => 'Only disqualified candidates can be reinstated. The candidate may have been reinstated already.'];
+        } elseif ((function_exists('mb_strlen') ? mb_strlen($riReason, 'UTF-8') : strlen($riReason)) < 5) {
+            $_SESSION['_flash'] = ['type' => 'error', 'message' => 'Enter a reason for reinstating (at least 5 characters).'];
+        } else {
+            $riReason = function_exists('mb_substr') ? mb_substr($riReason, 0, 255, 'UTF-8') : substr($riReason, 0, 255);
+            $riPrev = trim((string)($riRow['disq_prev_status'] ?? ''));
+            $riTarget = ($riPrev !== '' && in_array($riPrev, screening_status_options(), true) && !in_array($riPrev, ['Rejected', 'Offer Declined', 'On Hold'], true)) ? $riPrev : 'Pending';
+            if ($riTarget === 'Resume Shortlisted' && !($riRow['score'] !== null && (float)$riRow['score'] > 50.0)) {
+                $riTarget = 'Reviewed';
+            }
+            $riNotes = 'Reinstated after disqualification on ' . date('d M Y') . ': ' . $riReason . ' | Before: ' . trim((string)($riRow['screening_notes'] ?? ''));
+            $riNotes = function_exists('mb_substr') ? mb_substr($riNotes, 0, 500, 'UTF-8') : substr($riNotes, 0, 500);
+            $riUpd = db()->prepare("UPDATE candidate_resumes SET screening_status=?, screening_notes=?, disqualified_at=NULL, disqualified_by=NULL, disq_prev_status=NULL, status_updated_at=NOW(), status_updated_by=? WHERE id=? AND screening_status='Rejected' AND disqualified_at IS NOT NULL");
+            $riUpd->execute([$riTarget, $riNotes, (int)current_user()['id'], $riId]);
+            if ($riUpd->rowCount() === 0) {
+                $_SESSION['_flash'] = ['type' => 'error', 'message' => 'The candidate was changed by someone else in the meantime. Reload to see the latest.'];
+            } else {
+                fixf_bump_version(db(), 'candidate_resumes', $riId);
+                record_audit('candidate_reinstated', 'candidate_resume', $riId, ['restored_status' => $riTarget, 'restored_from' => $riPrev !== '' ? 'status before disqualification' : 'default (no previous status stored)', 'reason' => $riReason]);
+                $riName = trim((string)($riRow['candidate_name'] ?? '')) ?: (string)($riRow['filename'] ?: 'Candidate');
+                $_SESSION['_flash'] = ['type' => 'success', 'message' => "{$riName} reinstated with status {$riTarget}. The candidate is back in Job Match for " . (trim((string)$riRow['role_or_topic']) ?: 'the job role') . '.'];
+            }
+        }
+        header('Location: ' . route_url('closed-candidates'));
         exit;
     } elseif ($postAction === 'reopen-candidate') {
         require_login();
@@ -6984,13 +8765,36 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $roApplied = $roSet;
             }
             db()->prepare("UPDATE candidate_evaluation_reports SET onboarding_decision='pending', is_onboarded=0, closed_reason=NULL, closed_level=NULL, closed_by_user_id=NULL, closed_at=NULL, closed_prev_status=NULL WHERE id=?")->execute([$roId]);
+            // ADM-06: the level that closed the candidate (Rejected) is kept as history and taken out of the active
+            // progress, so the Account Manager can schedule that level again; a declined offer likewise.
+            $fxHist = [];
+            $fxToday = date('d M Y');
+            $fxRj = db()->prepare("SELECT level FROM candidate_interviews WHERE report_id=? AND removed_at IS NULL AND status='Rejected' ORDER BY level");
+            $fxRj->execute([$roId]);
+            $fxRjLevels = array_map('strval', $fxRj->fetchAll(PDO::FETCH_COLUMN));
+            foreach ($fxRjLevels as $fxLv) {
+                db()->prepare('UPDATE candidate_interviews SET removed_at=NOW(), removed_by_user_id=?, removed_reason=? WHERE report_id=? AND level=? AND removed_at IS NULL')
+                    ->execute([$meId, 'Rejected before reopen', $roId, $fxLv]);
+                $fxHist[] = "{$fxLv} Rejected before reopen on {$fxToday}";
+            }
+            if ((string)$roRow['onboarding_decision'] === 'offer_declined') {
+                db()->prepare('UPDATE candidate_evaluation_reports SET offer_status=NULL WHERE id=?')->execute([$roId]);
+                $fxHist[] = "Offer declined before reopen on {$fxToday}";
+            } elseif (!$fxHist) {
+                $fxHist[] = "Rejected before reopen on {$fxToday}" . (trim((string)($roRow['closed_reason'] ?? '')) !== '' ? ' (' . trim((string)$roRow['closed_reason']) . ')' : '');
+            }
+            fixf_bump_version(db(), 'candidate_evaluation_reports', $roId);
+            db()->prepare("UPDATE candidate_evaluation_reports SET reopened_at=NOW(), reopen_history=LEFT(CONCAT_WS(' | ', NULLIF(reopen_history,''), ?), 500) WHERE id=?")->execute([implode(' | ', $fxHist), $roId]);
+            $fxNext = $fxRjLevels
+                ? ' ' . implode(', ', $fxRjLevels) . ' Rejected is kept as history; the Account Manager can now schedule ' . implode(', ', $fxRjLevels) . ' again.'
+                : ((string)$roRow['onboarding_decision'] === 'offer_declined' ? ' The declined offer is kept as history; the Account Manager can record a new offer outcome.' : ' The Account Manager can now schedule the next interview or record the onboarding decision.');
             record_audit('candidate_reopened', 'evaluation_report', $roId, ['previous' => (string)$roRow['onboarding_decision'], 'closed_reason' => (string)($roRow['closed_reason'] ?? ''), 'restored_status' => $roApplied, 'restored_from' => $roSource, 'reason' => $roReason]);
             $roCand = trim((string)$roRow['candidate_name']) ?: 'Candidate';
             $roRole = trim((string)$roRow['role_or_topic']) ?: 'Job Role';
             $roActor = trim((string)(current_user()['full_name'] ?? '')) ?: role_display_label((string)current_user()['role']);
             notify_report_team(db(), $roId, 'candidate_reopened', "Candidate Reopened: {$roCand}", "{$roActor} reopened {$roCand} for {$roRole}. Reason: {$roReason}",
                 ['Candidate' => $roCand, 'Job Role' => $roRole, 'Reopened By' => $roActor, 'Reason' => $roReason], 'Reopened', '#7659D9', true);
-            $_SESSION['_flash'] = ['type' => 'success', 'message' => "{$roCand} reopened with status {$roApplied}. The Account Manager can continue the interview and onboarding steps."];
+            $_SESSION['_flash'] = ['type' => 'success', 'message' => "{$roCand} reopened with status {$roApplied}." . $fxNext];
         }
         header('Location: ' . route_url('closed-candidates'));
         exit;
@@ -7010,7 +8814,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($suName === '' || !filter_var($suEmail, FILTER_VALIDATE_EMAIL)) {
             $flash = ['type' => 'error', 'message' => 'Enter the Admin full name and a valid email address.'];
         } elseif (!password_meets_policy($suPw)) {
-            $flash = ['type' => 'error', 'message' => 'Password must be at least 16 characters with uppercase, lowercase, a number and a special character.'];
+            $flash = ['type' => 'error', 'message' => password_policy_error()];
         } elseif ($suPw !== $suPw2) {
             $flash = ['type' => 'error', 'message' => 'Password and confirm password do not match.'];
         } else {
@@ -7031,6 +8835,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         ->execute([$suEmail, password_hash($suPw, PASSWORD_BCRYPT), $suName, $suOrg !== '' ? $suOrg : null]);
                     $newAdminId = (int)$pdoSu->lastInsertId();
                     record_audit('admin_setup', 'user', $newAdminId, ['role' => 'admin']);
+                    session_regenerate_id(true);
+                    unset($_SESSION['csrf']);
                     $_SESSION['_flash'] = ['type' => 'success', 'message' => 'Admin account created. Sign in to continue.'];
                     header('Location: ' . route_url('login'));
                     exit;
@@ -7048,12 +8854,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $stmt->execute([$email]);
         $user = $stmt->fetch();
         if ($user && password_verify($password, $user['hashed_password'])) {
+            // CONC-11: new session id and CSRF token at sign-in (no session fixation).
+            session_regenerate_id(true);
+            unset($_SESSION['csrf']);
             $_SESSION['user'] = [
                 'id' => (int)$user['id'], 'email' => $user['email'], 'full_name' => $user['full_name'],
                 'role' => $user['role'], 'organization_name' => $user['organization_name'],
                 'profile_image' => $user['profile_image'] ?? null,
             ];
             $_SESSION['last_activity'] = time();
+            $_SESSION['session_version'] = (int)($user['session_version'] ?? 0);
             try { db()->prepare('UPDATE users SET last_login_at=NOW() WHERE id=?')->execute([(int)$user['id']]); } catch (Throwable $ignored) {}
             $target = $user['role'] === 'candidate' ? 'candidate-dashboard' : ($user['role'] === 'admin' ? 'admin-dashboard' : 'dashboard');
             if ((int)($user['must_reset_password'] ?? 0) === 1) {
@@ -7077,8 +8887,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($staffRequested) {
             $flash = ['type' => 'error', 'message' => 'Staff accounts (Admin, Account Manager, Recruiter, HR) are created by an Admin. Self-registration is for candidates only.'];
             record_audit('register_staff_blocked', 'user', null, ['requested' => array_values(array_filter([$portal, ...$requestedRoles]))]);
-        } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($password) < 6) {
-            $flash = ['type' => 'error', 'message' => 'Enter a valid email and password of at least 6 characters.'];
+        } elseif (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
+            $flash = ['type' => 'error', 'message' => 'Enter a valid email address.'];
+        } elseif (!password_meets_policy($password)) {
+            $flash = ['type' => 'error', 'message' => password_policy_error()];
+        } elseif (isset($_POST['confirm_password']) && (string)$_POST['confirm_password'] !== $password) {
+            $flash = ['type' => 'error', 'message' => 'Password and confirm password do not match.'];
         } else {
             $check = db()->prepare('SELECT id FROM users WHERE LOWER(email) = ?');
             $check->execute([$email]);
@@ -7130,17 +8944,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $user = db()->prepare('SELECT hashed_password FROM users WHERE id = ?');
         $user->execute([current_user()['id']]);
         $row = $user->fetch();
-        $meetsPolicy = strlen($newPw) >= 16
-            && preg_match('/[A-Z]/', $newPw)
-            && preg_match('/[a-z]/', $newPw)
-            && preg_match('/[0-9]/', $newPw)
-            && preg_match('/[^A-Za-z0-9]/', $newPw);
+        $meetsPolicy = password_meets_policy($newPw);
         if (!$row || !password_verify($curPw, $row['hashed_password'])) {
             $flash = ['type' => 'error', 'message' => 'Current password is incorrect.'];
         } elseif ($newPw === $curPw) {
             $flash = ['type' => 'error', 'message' => 'New password must be different from your current password.'];
         } elseif (!$meetsPolicy) {
-            $flash = ['type' => 'error', 'message' => 'New password must fulfill all password reset instructions (16+ chars, uppercase, lowercase, number, and special character).'];
+            $flash = ['type' => 'error', 'message' => password_policy_error()];
         } elseif ($newPw !== $confirmPw) {
             $flash = ['type' => 'error', 'message' => 'New password and confirm password do not match.'];
         } else {
@@ -7148,6 +8958,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $update->execute([password_hash($newPw, PASSWORD_BCRYPT), current_user()['id']]);
             $flash = ['type' => 'success', 'message' => 'Password changed successfully.'];
             record_audit('password_changed', 'user', (int)current_user()['id']);
+            // CONC-11/CONC-12: other sessions end; this one stays signed in with a new id, CSRF token and version.
+            $_SESSION['session_version'] = bump_session_version(db(), (int)current_user()['id']);
+            session_regenerate_id(true);
+            unset($_SESSION['csrf']);
             if (!empty($_SESSION['must_change_pw'])) {
                 $_SESSION['must_change_pw'] = false;
                 $_SESSION['_flash'] = $flash;
@@ -7165,6 +8979,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $stmt = db()->prepare('UPDATE users SET full_name=? WHERE id=?');
             $stmt->execute([$fullNameInput, current_user()['id']]);
             $_SESSION['user']['full_name'] = $fullNameInput;
+            if (!empty($_FILES['profile_image']['name']) && in_array((int)$_FILES['profile_image']['error'], [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true)) {
+                $flash = ['type' => 'error', 'message' => upload_too_large_message()];
+            }
             if (!empty($_FILES['profile_image']['name']) && $_FILES['profile_image']['error'] === UPLOAD_ERR_OK) {
                 $image = $_FILES['profile_image'];
                 $ext = strtolower(pathinfo($image['name'], PATHINFO_EXTENSION));
@@ -7246,13 +9063,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } else {
             $newPassword = (string)($_POST['new_password'] ?? '');
             $confirmPassword = (string)($_POST['confirm_password'] ?? '');
-            if (strlen($newPassword) < 6) {
-                $flash = ['type' => 'error', 'message' => 'Password must be at least 6 characters long.'];
+            if (!password_meets_policy($newPassword)) {
+                $flash = ['type' => 'error', 'message' => password_policy_error()];
             } elseif ($newPassword !== $confirmPassword) {
                 $flash = ['type' => 'error', 'message' => 'New password and confirm password do not match.'];
             } else {
                 $update = db()->prepare('UPDATE users SET hashed_password=?, must_reset_password=0 WHERE id=?');
                 $update->execute([password_hash($newPassword, PASSWORD_BCRYPT), (int)$resetState['user_id']]);
+                bump_session_version(db(), (int)$resetState['user_id']);
+                session_regenerate_id(true);
                 $_SESSION['pw_reset_success'] = (string)$resetState['email'];
                 unset($_SESSION['pw_reset']);
             }
@@ -7378,12 +9197,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     'submitted_items' => [],
                     'processed' => 0,
                 ];
+                $fileReport = []; // FILE-04: one line per uploaded file
                 if ($isBulk) {
                     foreach ($files['name'] as $fileIndex => $originalName) {
                         $fileErr = (int)($files['error'][$fileIndex] ?? UPLOAD_ERR_NO_FILE);
                         if ($fileErr === UPLOAD_ERR_NO_FILE) continue;
                         if ($fileErr !== UPLOAD_ERR_OK) {
                             $flash = ['type' => 'error', 'message' => upload_error_message($fileErr)];
+                            $fileReport[] = ['file' => basename((string)$originalName), 'result' => 'failed', 'reason' => in_array($fileErr, [UPLOAD_ERR_INI_SIZE, UPLOAD_ERR_FORM_SIZE], true) ? 'File too large. ' . upload_error_message($fileErr) : upload_error_message($fileErr)];
                             continue;
                         }
                         $filename = basename((string)$originalName);
@@ -7392,13 +9213,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $fileResumeText = extract_uploaded_document_text($tmpName, $filename, $extractErr);
                         if ($fileResumeText === '') {
                             $flash = ['type' => 'error', 'message' => $extractErr ?: 'Could not extract text from ' . $filename . '.'];
+                            $fileReport[] = ['file' => $filename, 'result' => 'failed', 'reason' => in_array(strtolower(pathinfo($filename, PATHINFO_EXTENSION)), ['pdf', 'docx', 'txt', 'md', 'csv'], true) ? 'No readable text found (scanned or image-only file, or the file is empty/unreadable).' : 'Wrong file type: upload PDF, DOCX, TXT, MD or CSV.'];
                             continue;
                         }
                         $roleCheck = assess_resume_jd_role_alignment($activeJdRole, $activeJdText, $fileResumeText . ($linkedinText ? "\n" . $linkedinText : ''), $filename);
                         if (empty($roleCheck['matched'])) {
                             $rejectedRoles[] = $roleCheck;
+                            $fileReport[] = ['file' => $filename, 'result' => 'skipped', 'reason' => 'Does not match the job role' . (!empty($roleCheck['detected_role']) ? ' (looks like ' . $roleCheck['detected_role'] . ')' : '') . '.'];
                             continue;
                         }
+                        $fileProcessedBefore = (int)$batchState['processed'];
+                        $fileDupBefore = count((array)($batchState['duplicates'] ?? []));
+                        $fileTextCut = strlen($fileResumeText) > RESUME_TEXT_MAX_BYTES;
                         if (!$bulkLinkedinStored && $linkedinText !== null && $linkedinTmpPath) {
                             $storedLinkedinPath = store_linkedin_upload($linkedinTmpPath, $linkedinFilename);
                             $linkedinExtractedJson = safe_json_encode(ai_extract_linkedin_profile($linkedinText));
@@ -7428,6 +9254,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             $batchState,
                             $resolvedPhone
                         );
+                        if ((int)$batchState['processed'] > $fileProcessedBefore) {
+                            $fileReport[] = ['file' => $filename, 'result' => 'saved', 'reason' => trim(($resolvedName === null ? 'No candidate name found: enter it in the list (marked "Name not found"). ' : '') . ($fileTextCut ? 'Text longer than 200 KB: only the first 200 KB was kept.' : ''))];
+                        } elseif (count((array)($batchState['duplicates'] ?? [])) > $fileDupBefore) {
+                            $fileReport[] = ['file' => $filename, 'result' => 'skipped', 'reason' => 'Duplicate: ' . (string)end($batchState['duplicates'])];
+                        } else {
+                            $fileReport[] = ['file' => $filename, 'result' => 'failed', 'reason' => 'Could not be saved.'];
+                        }
                     }
                 }
                 if ($attachedResumeIds) {
@@ -7572,6 +9405,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $dupTxt = 'Skipped ' . $dupCnt . ' duplicate resume' . ($dupCnt === 1 ? '' : 's') . ': ' . implode(' ', $batchState['duplicates']);
                     $flash = ($processed > 0 && is_array($flash)) ? ['type' => $flash['type'], 'message' => trim((string)$flash['message'] . ' ' . $dupTxt)] : ['type' => 'error', 'message' => $dupTxt . ' No new record was created.'];
                 }
+                if ($fileReport) {
+                    // FILE-04: summary of every file; the per-file list is shown on Job Match.
+                    $frCount = array_count_values(array_column($fileReport, 'result'));
+                    $frText = 'Upload summary: ' . (int)($frCount['saved'] ?? 0) . ' saved, ' . (int)($frCount['skipped'] ?? 0) . ' skipped, ' . (int)($frCount['failed'] ?? 0) . ' failed (' . count($fileReport) . ' file' . (count($fileReport) === 1 ? '' : 's') . ').';
+                    $flash = is_array($flash) ? ['type' => $flash['type'], 'message' => $frText . ' ' . (string)$flash['message']] : ['type' => (!empty($frCount['saved']) ? 'success' : 'error'), 'message' => $frText];
+                    $_SESSION['bulk_upload_report'] = $fileReport;
+                }
             } else {
                 $resumeUploadError = null;
                 $resumeTmpPath = null;
@@ -7631,7 +9471,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 @unlink(__DIR__ . '/' . ltrim((string)$storedResumePath, '/'));
                             }
                         } else {
-                        $stmt = db()->prepare('INSERT INTO candidate_resumes (source_material_id,uploaded_by_user_id,candidate_name,candidate_email,candidate_phone,filename,resume_file_path,resume_text,linkedin_url,linkedin_filename,linkedin_file_path,linkedin_text,linkedin_extracted,screening_status,assessment_status,is_deleted_from_match) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,\'Pending\',\'Pending\',0)');
+                        // FILE-03 / FILE-06 (see insert_bulk_matched_candidate)
+                        $nameMissingOne = trim((string)$resolvedName) === '';
+                        if ($nameMissingOne) $resolvedName = CANDIDATE_NAME_NOT_FOUND;
+                        $resumeText = (string)cap_resume_text($resumeText, $resumeTextCut);
+                        $linkedinText = cap_resume_text($linkedinText);
+                        $stmt = db()->prepare('INSERT INTO candidate_resumes (source_material_id,uploaded_by_user_id,candidate_name,candidate_email,candidate_phone,filename,resume_file_path,resume_text,linkedin_url,linkedin_filename,linkedin_file_path,linkedin_text,linkedin_extracted,screening_status,assessment_status,is_deleted_from_match,name_needs_review) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,\'Pending\',\'Pending\',0,?)');
                         $stmt->execute([
                             $_SESSION['source_id'],
                             current_user()['id'],
@@ -7646,6 +9491,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             $storedLinkedinPath,
                             $linkedinText,
                             $linkedinExtractedJson,
+                            $nameMissingOne ? 1 : 0,
                         ]);
                         $newResumeId = (int)db()->lastInsertId();
                         $_SESSION['resume_id'] = $newResumeId;
@@ -7687,12 +9533,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 false
                             );
                             $msg .= empty($autoMatch['qualified'])
-                                ? ' Match Score: ' . $autoMatch['final_score'] . '% — Auto-rejected (below 50% threshold).'
-                                : ' Match Score: ' . $autoMatch['final_score'] . '% — Qualified (>= 50% threshold).';
+                                ? ' Match Score: ' . $autoMatch['final_score'] . '% — Auto-rejected (50% or below). ' . match_threshold_rule_text()
+                                : ' Match Score: ' . $autoMatch['final_score'] . '% — Qualified (above 50%).';
                             if (!$isProceedEligible) {
                                 $msg .= ' Candidate is not qualified (match score must exceed 50%).';
                             }
                         }
+                        if ($nameMissingOne) $msg .= ' No candidate name was found in the resume: enter it in the candidate list (marked "Name not found").';
+                        if (!empty($resumeTextCut)) $msg .= ' The resume text was longer than 200 KB, so only the first 200 KB was kept.';
                         $flash = ['type' => ($isProceedEligible ? 'success' : 'error'), 'message' => $msg];
                         }
                     }
@@ -7738,6 +9586,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $newPath = store_linkedin_upload($liFile['tmp_name'], $newName);
                         $extractedText = extract_uploaded_document_text($liFile['tmp_name'], $newName, $liError);
                         if ($extractedText !== '') {
+                            $extractedText = (string)cap_resume_text($extractedText); // FILE-06
                             $linkedinFilename = $newName;
                             $storedLinkedinPath = $newPath;
                             $linkedinText = $extractedText;
@@ -7756,6 +9605,53 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
             }
         }
+    } elseif ($postAction === 'past-resumes-picker') {
+        // PERF-03: Job Match loads the "Potential Candidate Profiles" list only when the dialog opens.
+        require_login();
+        if (!in_array((string)(current_user()['role'] ?? ''), ['recruiter', 'hr', 'account_manager'], true)) {
+            json_response(['ok' => false, 'message' => 'Not available for your role.'], 403);
+        }
+        $pickSrc = (int)($_SESSION['source_id'] ?? 0);
+        if ($pickSrc > 0 && !user_can_access_source(db(), $pickSrc)) $pickSrc = 0;
+        $pickRows = fetch_own_submitted_resumes(db(), (int)current_user()['id'], true, $pickSrc);
+        $pickMap = [];
+        foreach ($pickRows as $pr) {
+            $pickMap[(int)$pr['id']] = [
+                'id' => (int)$pr['id'],
+                'candidate_name' => trim((string)($pr['candidate_name'] ?? '')) ?: (trim((string)($pr['filename'] ?? '')) ?: 'Candidate #' . (int)$pr['id']),
+                'candidate_email' => trim((string)($pr['candidate_email'] ?? '')),
+                'filename' => trim((string)($pr['filename'] ?? '')),
+                'role_or_topic' => trim((string)($pr['role_or_topic'] ?? '')) ?: 'Job Role',
+                'match_score' => $pr['match_score'] !== null ? round((float)$pr['match_score'], 1) : null,
+                'screening_status' => trim((string)($pr['screening_status'] ?? 'Pending')) ?: 'Pending',
+                'assessment_status' => trim((string)($pr['assessment_status'] ?? 'Not Started')) ?: 'Not Started',
+                'outcome_status_label' => (string)($pr['outcome_status_label'] ?? 'In Pipeline'),
+                'already_in_current_job' => !empty($pr['already_in_current_job']),
+            ];
+        }
+        header('Content-Type: application/json; charset=UTF-8');
+        echo safe_json_encode(['ok' => true, 'count' => count($pickRows), 'map' => (object)$pickMap, 'html' => render_past_resumes_picker_html($pickRows)]);
+        exit;
+    } elseif ($postAction === 'update-candidate-name') {
+        // FILE-03: the recruiter enters the name of a candidate whose resume had no readable name.
+        require_login();
+        $fixId = (int)($_POST['resume_id'] ?? 0);
+        $fixName = trim((string)preg_replace('/\s+/u', ' ', (string)($_POST['candidate_name'] ?? '')));
+        $fixStmt = db()->prepare('SELECT id, source_material_id, uploaded_by_user_id, candidate_name FROM candidate_resumes WHERE id=? LIMIT 1');
+        $fixStmt->execute([$fixId]);
+        $fixRow = $fixStmt->fetch();
+        $fixBack = safe_return_route((string)($_POST['return_to'] ?? 'match'), 'match', ['match', 'dashboard']);
+        if (!$fixRow || in_array((string)(current_user()['role'] ?? ''), ['candidate', 'admin'], true) || !user_can_view_resume_row(db(), $fixRow)) {
+            $_SESSION['_flash'] = ['type' => 'error', 'message' => 'Candidate not found or access denied.'];
+        } elseif (mb_strlen($fixName) < 2 || mb_strlen($fixName) > 150 || !preg_match('/\p{L}/u', $fixName) || strcasecmp($fixName, CANDIDATE_NAME_NOT_FOUND) === 0) {
+            $_SESSION['_flash'] = ['type' => 'error', 'message' => 'Enter the candidate\'s name (2 to 150 characters, letters required).'];
+        } else {
+            db()->prepare('UPDATE candidate_resumes SET candidate_name=?, name_needs_review=0 WHERE id=?')->execute([$fixName, $fixId]);
+            record_audit('candidate_name_updated', 'candidate_resume', $fixId, ['from' => (string)($fixRow['candidate_name'] ?? ''), 'to' => $fixName]);
+            $_SESSION['_flash'] = ['type' => 'success', 'message' => 'Candidate name saved: ' . $fixName . '.'];
+        }
+        header('Location: ' . route_url($fixBack));
+        exit;
     } elseif ($postAction === 'analyze-match') {
         require_login();
         $selectedResumeId = (int)($_POST['resume_id'] ?? ($_SESSION['resume_id'] ?? 0));
@@ -7779,13 +9675,19 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $flash = [
                     'type' => 'success',
                     'message' => empty($matchRes['qualified'])
-                        ? 'Job match analysis complete (' . $matchRes['final_score'] . '%). Candidate auto-rejected (below 50% threshold).'
-                        : 'Job match analysis complete (' . $matchRes['final_score'] . '%). Candidate qualified (>= 50% threshold).',
+                        ? 'Job match analysis complete (' . $matchRes['final_score'] . '%). Candidate auto-rejected (50% or below). ' . match_threshold_rule_text()
+                        : 'Job match analysis complete (' . $matchRes['final_score'] . '%). Candidate qualified (above 50%).',
                 ];
             } else {
                 $flash = ['type' => 'error', 'message' => 'Could not run job match analysis for the selected candidate.'];
             }
+            if (!empty($matchRes['reused']) && is_array($flash)) {
+                $flash['message'] .= ' The resume and job description have not changed since the last analysis, so the stored result was used.';
+            }
         }
+        $_SESSION['_flash'] = $flash;
+        header('Location: ' . route_url('match'));
+        exit;
     } elseif ($postAction === 'generate-assessment') {
         require_login();
         $isAjaxGen = !empty($_POST['ajax']);
@@ -8004,8 +9906,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $srcCheck = db()->prepare("SELECT id, role_or_topic, priority, time_limit, job_type, vacancies FROM jd_uploads WHERE id IN ($srcPh)");
                 $srcCheck->execute($sourceIds);
             } else {
-                $srcCheck = db()->prepare("SELECT id, role_or_topic, priority, time_limit, job_type, vacancies FROM jd_uploads WHERE user_id=? AND id IN ($srcPh)");
-                $srcCheck->execute(array_merge([current_user()['id']], $sourceIds));
+                // AM-10: an AM may also assign an unassigned job role of the same organisation.
+                $fxOrgAs = trim((string)(current_user()['organization_name'] ?? ''));
+                $srcCheck = db()->prepare("SELECT id, role_or_topic, priority, time_limit, job_type, vacancies FROM jd_uploads WHERE (user_id=? OR (? <> '' AND LOWER(COALESCE(organization_name,''))=LOWER(?) AND NOT EXISTS (SELECT 1 FROM jd_assignments x WHERE x.source_material_id=jd_uploads.id))) AND id IN ($srcPh)");
+                $srcCheck->execute(array_merge([current_user()['id'], $fxOrgAs, $fxOrgAs], $sourceIds));
             }
             $validSources = $srcCheck->fetchAll();
 
@@ -8124,9 +10028,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 } elseif ($scrChangedUc && $screeningStatus === 'Offer Declined') {
                     $ucErr = 'Offer Declined is recorded by the Account Manager as the interview offer outcome.';
                 } elseif ($scrChangedUc && $screeningStatus === 'Resume Shortlisted' && !$over50Uc) {
-                    $ucErr = 'Candidates at or below 50% cannot be shortlisted.';
+                    $ucErr = match_threshold_rule_text();
                 } elseif ($scrChangedUc && $curScrUc === 'Rejected' && !$over50Uc) {
-                    $ucErr = 'This candidate was auto-rejected on job match analysis (at or below 50%) and cannot be moved back into the pipeline.';
+                    $ucErr = 'This candidate was auto-rejected on job match analysis (50% or below) and cannot be moved back into the pipeline.';
                 }
                 $notesChangedUc = trim((string)($rRow['screening_notes'] ?? '')) !== $screeningNotes;
                 if ($ucErr !== '') {
@@ -8145,6 +10049,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         if ($scrChangedUc) $ucAudit['screening_status'] = ($curScrUc !== '' ? $curScrUc : '—') . ' -> ' . $screeningStatus;
                         if ($assChangedUc) $ucAudit['assessment_status'] = ($curAssUc !== '' ? $curAssUc : '—') . ' -> ' . $assessmentStatus;
                         if ($notesChangedUc) $ucAudit['notes'] = 'updated';
+                        fixf_bump_version(db(), 'candidate_resumes', $resumeId);
+                        if ($scrChangedUc && $screeningStatus !== 'Rejected') {
+                            db()->prepare('UPDATE candidate_resumes SET disqualified_at=NULL, disqualified_by=NULL, disq_prev_status=NULL WHERE id=?')->execute([$resumeId]);
+                        }
                         record_audit('candidate_status_updated', 'candidate_resume', $resumeId, $ucAudit);
                         $flash = ['type' => 'success', 'message' => 'Candidate screening and assessment statuses updated.'];
                     }
@@ -8236,7 +10144,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 foreach ($validEmails as $email) {
                     $token = bin2hex(random_bytes(24));
                     $name = $candidateName !== '' ? $candidateName : explode('@', $email)[0];
-                    $candidate = db()->prepare('SELECT id FROM users WHERE LOWER(email)=? LIMIT 1');
+                    $candidate = db()->prepare("SELECT id FROM users WHERE LOWER(email)=? AND role='candidate' LIMIT 1");
                     $candidate->execute([$email]);
                     $candidateRow = $candidate->fetch();
                     $resumeId = null;
@@ -8271,7 +10179,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     if ($mailSent) $sentCount++;
                 }
                 $countTotal = count($validEmails);
-                $flash = ['type' => 'success', 'message' => $sentCount > 0 ? $sentCount . ' email invitation(s) sent successfully.' : $countTotal . ' invitation link(s) created (email delivery unavailable).'];
+                $flash = $sentCount === $countTotal
+                    ? ['type' => 'success', 'message' => $sentCount . ' invitation email(s) sent.']
+                    : ['type' => 'info', 'message' => ($sentCount > 0 ? $sentCount . ' invitation email(s) sent. ' : '') . ($countTotal - $sentCount) . ' invitation link(s) created, but the email could not be sent. Copy the link from the status table and share it yourself.'];
             }
         }
     } elseif ($postAction === 'create-resume-links') {
@@ -8305,7 +10215,25 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $undeliveredLogins = [];
                 $staffEmailSkipped = [];
                 $alreadyHadLogin = [];
+                $noEmailLinks = [];
+                $unsentLinks = [];
+                $emailedLinks = 0;
                 foreach ($eligibleResumes as $resume) {
+                    // CONC-08 / CONC-10: one request at a time per candidate. Parallel requests for the same candidate
+                    // then see the first one's link (no second invitation, no duplicate login), and a candidate
+                    // disqualified meanwhile gets no link.
+                    if (!empty($fxLockedRes)) {
+                        fixf_resume_unlock(db(), $fxLockedRes);
+                    }
+                    $fxLockedRes = (int)$resume['id'];
+                    fixf_resume_lock(db(), $fxLockedRes);
+                    $fxNowSt = db()->prepare('SELECT screening_status, COALESCE(is_deleted_from_match,0) FROM candidate_resumes WHERE id=?');
+                    $fxNowSt->execute([$fxLockedRes]);
+                    $fxNow = $fxNowSt->fetch(PDO::FETCH_NUM);
+                    if (!$fxNow || !in_array((string)$fxNow[0], ['Resume Shortlisted', 'Shortlisted'], true) || (int)$fxNow[1] === 1) {
+                        $fxChangedSkipped[] = trim((string)($resume['candidate_name'] ?? '')) ?: ('Candidate #' . $fxLockedRes);
+                        continue;
+                    }
                     $contact = extract_candidate_contact_from_resume((string)($resume['resume_text'] ?? ''), (string)($resume['filename'] ?? ''), (string)($resume['linkedin_text'] ?? ''), $resume['linkedin_url'] ?? null);
                     $name = trim((string)($resume['candidate_name'] ?: '')) ?: $contact['name'];
                     if ($name === '') {
@@ -8318,7 +10246,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                             ->execute([$name, $email, (int)$resume['id']]);
                     }
                     if (!filter_var($email, FILTER_VALIDATE_EMAIL)) {
-                        $email = 'resume'.$resume['id'].'@assessment.local';
+                        // REC-12: no invented address. The link is created; the recruiter shares it.
+                        $email = '';
                     }
 
                     $candUserId = null;
@@ -8327,7 +10256,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $linkExisting = false;
                     $acctLookup = db()->prepare('SELECT id, role FROM users WHERE LOWER(email)=? LIMIT 1');
                     $acctLookup->execute([$email]);
-                    $existingUser = $acctLookup->fetch() ?: null;
+                    $existingUser = $email !== '' ? ($acctLookup->fetch() ?: null) : null;
                     $isStaffEmail = $existingUser && (string)$existingUser['role'] !== 'candidate';
                     if ($createCandLogin && $isStaffEmail) {
                         // REC-01: a staff account is never changed from here; this candidate is skipped.
@@ -8335,14 +10264,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         record_audit('candidate_login_refused_staff_email', 'user', (int)$existingUser['id'], ['resume_id' => (int)$resume['id'], 'via' => 'create-resume-links']);
                         continue;
                     }
-                    if ($createCandLogin && !str_ends_with($email, '@assessment.local')) {
+                    if ($createCandLogin && $email !== '' && !str_ends_with($email, '@assessment.local')) {
                         if ($existingUser) {
                             // Existing candidate account: link only. No password reset, no reactivation.
                             $candUserId = (int)$existingUser['id'];
                             $linkExisting = true;
                             $alreadyHadLogin[] = $name;
                         } else {
-                            $tempPassword = 'Ta@' . substr(bin2hex(random_bytes(5)), 0, 8);
+                            $tempPassword = generate_temp_password();
                             $pwHash = password_hash($tempPassword, PASSWORD_DEFAULT);
                             db()->prepare('INSERT INTO users (email,full_name,hashed_password,role,is_active,must_reset_password,email_verified_at) VALUES (?,?,?,\'candidate\',1,1,NOW())')
                                 ->execute([$email, $name, $pwHash]);
@@ -8358,7 +10287,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $existing = db()->prepare('SELECT id, candidate_email, invitation_token FROM assessment_invitations WHERE assessment_generation_id=? AND candidate_resume_id=? AND (LOWER(COALESCE(candidate_email,""))=? OR LOWER(COALESCE(candidate_email,""))=? OR LOWER(COALESCE(candidate_name,""))=?) LIMIT 1');
                     $existing->execute([$_SESSION['assessment_id'], (int)$resume['id'], $email, 'resume'.$resume['id'].'@assessment.local', strtolower($name)]);
                     if ($existingRow = $existing->fetch()) {
-                        if (str_ends_with(strtolower((string)$existingRow['candidate_email']), '@assessment.local') && !str_ends_with($email, '@assessment.local')) {
+                        if ($email !== '' && str_ends_with(strtolower((string)$existingRow['candidate_email']), '@assessment.local') && !str_ends_with($email, '@assessment.local')) {
                             db()->prepare('UPDATE assessment_invitations SET candidate_name=?, candidate_email=? WHERE id=?')
                                 ->execute([$name, $email, (int)$existingRow['id']]);
                         }
@@ -8387,10 +10316,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $insert = db()->prepare('INSERT INTO assessment_invitations (assessment_generation_id,candidate_resume_id,candidate_name,candidate_email,invitation_token,status,email_sent,email_delivery_status,duration_minutes,invited_by_user_id,candidate_user_id,login_created) VALUES (?,?,?,?,?,\'pending\',0,\'link_ready\',?,?,?,?)');
                     $insert->execute([$_SESSION['assessment_id'], (int)$resume['id'], $name, $email, $token, $duration, current_user()['id'], $candUserId, $loginFlag]);
                     $invitationId = (int)db()->lastInsertId();
+                    fixf_bump_version(db(), 'candidate_resumes', (int)$resume['id']);
 
                     $link = application_base_url().'/candidate-assessment?token='.urlencode($token);
                     $smtpErr = null;
-                    $mailSent = send_invitation_email($email, $name, $link, $smtpErr, [
+                    $mailSent = $email !== '' && send_invitation_email($email, $name, $link, $smtpErr, [
                         'role_title' => $roleTitleInv,
                         'duration_minutes' => $duration,
                         'company_name' => $companyNameInv,
@@ -8399,20 +10329,37 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     ]);
                     db()->prepare('UPDATE assessment_invitations SET email_sent=?,email_delivery_status=?,email_sent_at=? WHERE id=?')
                         ->execute([$mailSent ? 1 : 0, $mailSent ? 'sent' : ($loginFlag ? 'portal' : 'link_ready'), $mailSent ? date('Y-m-d H:i:s') : null, $invitationId]);
+                    if ($mailSent) {
+                        $emailedLinks++;
+                    } elseif ($email === '') {
+                        $noEmailLinks[] = $name;
+                    } else {
+                        $unsentLinks[] = $name;
+                    }
                     if (!$mailSent && $loginFlag && $tempPassword) $undeliveredLogins[] = $name . ' (' . $email . '): ' . $tempPassword;
 
                     $notif = db()->prepare('INSERT INTO recruiter_notifications (user_id,invitation_id,type,title,message,candidate_name,candidate_email,is_read) VALUES (?,?,?,?,?,?,?,0)');
-                    $notif->execute([current_user()['id'],$invitationId,'invitation','Selected assessment link created','A unique assessment link was created for a selected candidate.',$name,$email]);
+                    $notif->execute([current_user()['id'],$invitationId,'invitation','Assessment link created: ' . $name, 'Assessment link created for ' . $name . ($roleTitleInv !== '' ? ' (' . $roleTitleInv . ')' : '') . '.',$name,$email]);
                     db()->prepare("UPDATE candidate_resumes SET assessment_status='Invited', status_updated_at=NOW(), status_updated_by=? WHERE id=? AND assessment_status IN ('Pending','Not Started','Reviewed','')")
                         ->execute([current_user()['id'], (int)$resume['id']]);
                     $created++;
                 }
                 $msg = $created > 0 ? $created.' assessment link(s) created for the selected candidate(s).' : 'Assessment links updated for the selected candidate(s).';
                 if ($loginsCreated > 0) {
-                    $msg .= ' Generated candidate portal login & temporary password for '.$loginsCreated.' candidate(s); passwords are emailed to candidates and not stored.';
+                    $loginsEmailed = max(0, $loginsCreated - count($undeliveredLogins));
+                    $msg .= ' Created a candidate portal login for '.$loginsCreated.' candidate(s).' . ($loginsEmailed > 0 ? ' '.$loginsEmailed.' temporary password(s) were emailed with the link (passwords are not stored).' : '');
                 }
                 if ($undeliveredLogins) {
                     $msg .= ' Email could not be sent, so share these temporary passwords now (they are shown only once): ' . implode('; ', $undeliveredLogins) . '.';
+                }
+                if ($emailedLinks > 0) {
+                    $msg .= ' Invitation email sent to ' . $emailedLinks . ' candidate(s).';
+                }
+                if ($unsentLinks) {
+                    $msg .= ' Email could not be sent to ' . implode(', ', $unsentLinks) . ': copy the link from the status table and share it yourself.';
+                }
+                if ($noEmailLinks) {
+                    $msg .= ' No email on file for ' . implode(', ', $noEmailLinks) . ': copy the link and share it yourself.';
                 }
                 if ($alreadyHadLogin) {
                     $msg .= ' ' . count($alreadyHadLogin) . ' candidate(s) already have a login, so the assessment was linked to their existing account (password unchanged): ' . implode(', ', $alreadyHadLogin) . '.';
@@ -8422,6 +10369,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $msg .= ' Not processed: This email belongs to a staff account (' . implode(', ', $staffEmailSkipped) . '). No login or link was created for it.';
                     if ($created === 0 && $loginsCreated === 0 && !$alreadyHadLogin && count($staffEmailSkipped) === count($eligibleResumes)) {
                         $msg = 'This email belongs to a staff account (' . implode(', ', $staffEmailSkipped) . '). No candidate login or assessment link was created.';
+                        $flashType = 'error';
+                    }
+                }
+                if (!empty($fxChangedSkipped)) {
+                    $msg .= ' Not processed because the screening status changed meanwhile (reload to see the latest): ' . implode(', ', $fxChangedSkipped) . '.';
+                    if ($created === 0 && $loginsCreated === 0 && count($fxChangedSkipped) === count($eligibleResumes)) {
+                        $msg = 'No assessment link was created: the screening status of ' . implode(', ', $fxChangedSkipped) . ' changed meanwhile. Reload to see the latest.';
                         $flashType = 'error';
                     }
                 }
@@ -8488,7 +10442,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $candNameB = trim((string)($candB['candidate_name'] ?? '')) ?: (pathinfo((string)($candB['filename'] ?? ''), PATHINFO_FILENAME) ?: 'Candidate #' . $ridB);
                     $candEmailB = strtolower(trim((string)($candB['candidate_email'] ?? '')));
                     if (!filter_var($candEmailB, FILTER_VALIDATE_EMAIL)) {
-                        $candEmailB = 'resume' . $ridB . '@assessment.local';
+                        $candEmailB = '';
                     }
                     $prevNote = trim((string)($candB['screening_notes'] ?? ''));
                     $noteTag = 'On-Behalf Assessment Remarks: ' . $behalfRemarks;
@@ -8567,8 +10521,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $cuStmt = db()->prepare("SELECT must_reset_password FROM users WHERE id=? AND role='candidate' LIMIT 1");
                     $cuStmt->execute([(int)$invite['candidate_user_id']]);
                     if ((string)$cuStmt->fetchColumn() === '1') {
-                        $resendTempPw = 'Ta@' . substr(bin2hex(random_bytes(5)), 0, 8);
+                        $resendTempPw = generate_temp_password();
                         db()->prepare('UPDATE users SET hashed_password=?, must_reset_password=1 WHERE id=?')->execute([password_hash($resendTempPw, PASSWORD_DEFAULT), (int)$invite['candidate_user_id']]);
+                        bump_session_version(db(), (int)$invite['candidate_user_id']);
                     }
                 }
                 $smtpErr = null;
@@ -8591,6 +10546,31 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 }
             }
         }
+    } elseif ($postAction === 'extend-invitation') {
+        require_non_admin_operations();
+        $exInvId = (int)($_POST['invitation_id'] ?? 0);
+        $exSt = db()->prepare('SELECT i.*, g.source_material_id FROM assessment_invitations i LEFT JOIN assessment_generations g ON g.id=i.assessment_generation_id WHERE i.id=? LIMIT 1');
+        $exSt->execute([$exInvId]);
+        $exInv = $exSt->fetch() ?: null;
+        $exMe = current_user();
+        $exCan = $exInv && in_array((string)($exMe['role'] ?? ''), ['recruiter', 'account_manager', 'hr'], true)
+            && ((int)$exInv['invited_by_user_id'] === (int)$exMe['id'] || ((int)($exInv['source_material_id'] ?? 0) > 0 && user_can_access_source(db(), (int)$exInv['source_material_id'])));
+        if (!$exCan) {
+            $flash = ['type' => 'error', 'message' => 'Invitation not found.'];
+        } elseif (strtolower((string)$exInv['status']) === 'submitted') {
+            $flash = ['type' => 'error', 'message' => 'This assessment was already submitted; the link does not need more time.'];
+        } else {
+            $exOld = invitation_effective_expiry($exInv);
+            db()->prepare('UPDATE assessment_invitations SET expires_at = GREATEST(COALESCE(expires_at, created_at + INTERVAL ' . INVITATION_VALID_DAYS . ' DAY, NOW()), NOW()) + INTERVAL ' . INVITATION_VALID_DAYS . ' DAY WHERE id=?')->execute([$exInvId]);
+            $exNewSt = db()->prepare('SELECT expires_at FROM assessment_invitations WHERE id=?');
+            $exNewSt->execute([$exInvId]);
+            $exNew = (string)$exNewSt->fetchColumn();
+            record_audit('invitation_extended', 'invitation', $exInvId, ['candidate' => (string)$exInv['candidate_name'], 'from' => $exOld, 'to' => $exNew]);
+            $flash = ['type' => 'success', 'message' => 'The assessment link for ' . ((string)$exInv['candidate_name'] ?: 'the candidate') . ' now expires on ' . date('d M Y H:i', (int)strtotime($exNew)) . '.'];
+        }
+        $_SESSION['_flash'] = $flash;
+        header('Location: ' . route_url('assessment'));
+        exit;
     } elseif ($postAction === 'create-candidate-login') {
         require_login();
         if (empty($_SESSION['assessment_id'])) {
@@ -8598,9 +10578,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } else {
             $name = trim((string)$_POST['candidate_name']);
             $email = strtolower(trim((string)$_POST['candidate_email']));
-            $password = trim((string)($_POST['candidate_password'] ?? '')) ?: bin2hex(random_bytes(4));
-            if (!$name || !filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($password)<6) {
-                $flash = ['type'=>'error','message'=>'Enter candidate name, valid email, and a password of at least 6 characters.'];
+            $password = trim((string)($_POST['candidate_password'] ?? '')) ?: generate_temp_password();
+            if (!$name || !filter_var($email, FILTER_VALIDATE_EMAIL)) {
+                $flash = ['type'=>'error','message'=>'Enter the candidate name and a valid email.'];
+            } elseif (!password_meets_policy($password)) {
+                $flash = ['type'=>'error','message'=>password_policy_error()];
             } else {
                 $check = db()->prepare('SELECT id, role FROM users WHERE LOWER(email)=? LIMIT 1');
                 $check->execute([$email]);
@@ -8655,11 +10637,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $rEmail = strtolower(trim((string)$rCheck->fetchColumn()));
                 if ($rEmail !== '' && $rEmail === $email) $resumeId = (int)$_SESSION['resume_id'];
             }
-            $candidateLookup = db()->prepare('SELECT id FROM users WHERE LOWER(email)=? LIMIT 1');
+            $candidateLookup = db()->prepare("SELECT id FROM users WHERE LOWER(email)=? AND role='candidate' LIMIT 1");
             $candidateLookup->execute([$email]);
             $candidateUser = $candidateLookup->fetch();
             $stmt = db()->prepare('INSERT INTO assessment_invitations (assessment_generation_id,candidate_resume_id,candidate_name,candidate_email,invitation_token,status,email_sent,email_delivery_status,duration_minutes,invited_by_user_id,candidate_user_id) VALUES (?,?,?,?,?,?,?,?,?,?,?)');
-            $stmt->execute([$_SESSION['assessment_id'], $resumeId, $name, $email ?: null, $token, 'in_progress', 0, 'not_sent', $duration, current_user()['id'], $candidateUser['id'] ?? null]);
+            $stmt->execute([$_SESSION['assessment_id'], $resumeId, $name, $email, $token, 'in_progress', 0, 'not_sent', $duration, current_user()['id'], $candidateUser['id'] ?? null]);
             if ($resumeId) {
                 db()->prepare("UPDATE candidate_resumes SET assessment_status='In Progress', status_updated_at=NOW(), status_updated_by=? WHERE id=?")
                     ->execute([current_user()['id'], (int)$resumeId]);
@@ -8728,6 +10710,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ((string)$hbInv['status'] === 'submitted') {
             json_response(['ok' => false, 'submitted' => true]);
         }
+        if (!isset($_COOKIE[session_name()])) {
+            json_response(['ok' => false, 'cookies_blocked' => true, 'message' => assessment_cookies_blocked_message()]);
+        }
         $hbOwned = assessment_claim_session(db(), (int)$hbInv['id']);
         json_response(['ok' => $hbOwned, 'taken' => !$hbOwned]);
     } elseif ($postAction === 'submit-assessment') {
@@ -8735,11 +10720,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $invitation = db()->prepare('SELECT * FROM assessment_invitations WHERE invitation_token=?');
         $invitation->execute([$token]); $invite = $invitation->fetch();
         if (!$invite || $invite['status'] === 'submitted') $flash = ['type' => 'error', 'message' => 'Invalid or already submitted invitation.'];
+        elseif (invitation_is_expired($invite)) $flash = ['type' => 'error', 'message' => invitation_expired_message()];
+        elseif (!isset($_COOKIE[session_name()]) && !assessment_claim_session(db(), (int)$invite['id'])) $flash = ['type' => 'error', 'message' => assessment_cookies_blocked_message()];
         elseif (!assessment_claim_session(db(), (int)$invite['id'])) $flash = ['type' => 'error', 'message' => 'This assessment is currently open in another browser or device. Submissions are only accepted from the browser where the assessment is active.'];
         else {
             $generation = db()->prepare('SELECT * FROM assessment_generations WHERE id=?');
             $submitClock = assessment_time_state(db(), $invite);
             $isLateSubmit = $submitClock['started'] && $submitClock['elapsed'] > $submitClock['limit'] + $submitClock['grace'];
+            if ((string)($_POST['auto_submit'] ?? '') === '1' && $submitClock['started'] && $submitClock['elapsed'] >= $submitClock['limit'] - 15) $_SESSION['hz_assess_timeup'][$token] = 1; // CAND-07
             $generation->execute([$invite['assessment_generation_id']]); $generationRow = $generation->fetch();
             $payload = json_decode((string)$generationRow['questions'], true) ?: ['questions' => []];
             $questions = $payload['questions'] ?? [];
@@ -8787,7 +10775,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     ->execute([(int)$invite['candidate_resume_id']]);
             }
             $notif = db()->prepare('INSERT INTO recruiter_notifications (user_id,invitation_id,report_id,type,title,message,candidate_name,candidate_email,score_percentage,is_read) VALUES (?,?,?,?,?,?,?,?,?,0)');
-            $notif->execute([$invite['invited_by_user_id'], $invite['id'], $reportId, 'report', 'Assessment submitted', 'A candidate assessment has been submitted.', $invite['candidate_name'], $invite['candidate_email'], $percent]);
+            $notif->execute([$invite['invited_by_user_id'], $invite['id'], $reportId, 'report', 'Assessment submitted: ' . (trim((string)$invite['candidate_name']) ?: 'Candidate'), (trim((string)$invite['candidate_name']) ?: 'A candidate') . ' submitted the assessment (' . round((float)$percent, 1) . '%).', $invite['candidate_name'], $invite['candidate_email'], $percent]);
             header('Location: ' . route_url('public-report', ['token' => $token]));
             exit;
         }
@@ -8923,9 +10911,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         require_account_manager_operations();
         $reportId = (int)($_POST['report_id'] ?? 0);
         $decision = strtolower(trim((string)($_POST['decision'] ?? '')));
-        $onbNotes = trim((string)($_POST['onboarding_notes'] ?? ''));
+        $onbNotes = trim((string)preg_replace('/\s+/u', ' ', (string)($_POST['onboarding_notes'] ?? '')));
+        $onbNotes = function_exists('mb_substr') ? mb_substr($onbNotes, 0, 500, 'UTF-8') : substr($onbNotes, 0, 500);
         if ($reportId <= 0 || !in_array($decision, ['onboard', 'hold', 'reject', 'resume'], true)) {
             $flash = ['type' => 'error', 'message' => 'Invalid onboarding decision.'];
+        } elseif ($decision === 'reject' && (function_exists('mb_strlen') ? mb_strlen($onbNotes, 'UTF-8') : strlen($onbNotes)) < 5) {
+            // AM-05: a rejection needs a reason; it is stored, audited and passed to the recruiter (REC-17).
+            $flash = ['type' => 'error', 'message' => 'Enter the reason for rejecting the candidate (at least 5 characters).'];
+            if (!empty($_POST['return_to'])) {
+                $_SESSION['_flash'] = $flash;
+                header('Location: ' . route_url(safe_return_route($_POST['return_to'], 'reports', ['reports', 'dashboard'])));
+                exit;
+            }
         } else {
             $amId = (int)current_user()['id'];
             $chk = db()->prepare("SELECT r.id, r.candidate_name, a.source_material_id, i.id AS invitation_id, i.candidate_resume_id, j.role_or_topic, j.client_name, j.job_ref_code FROM candidate_evaluation_reports r JOIN assessment_generations a ON a.id=r.assessment_generation_id JOIN jd_uploads j ON j.id=a.source_material_id LEFT JOIN assessment_invitations i ON i.evaluation_report_id=r.id LEFT JOIN jd_assignments ja ON ja.source_material_id=j.id WHERE r.id=? AND (j.user_id=? OR ja.assigned_by_user_id=? OR LOWER(j.organization_name)=LOWER(?)) LIMIT 1");
@@ -8947,7 +10944,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $curDecRow = $offRow->fetch() ?: [];
                     $decPrev = strtolower(trim((string)($curDecRow['onboarding_decision'] ?? '')));
                     $onbIvReason = '';
-                    if (in_array($decPrev, ['rejected', 'offer_declined'], true)) {
+                    // CONC-09: the same decision again (double click, second tab) changes nothing and notifies nobody.
+                    $decSame = ($decision === 'reject' && $decPrev === 'rejected') || ($decision === 'hold' && $decPrev === 'on_hold') || ($decision === 'onboard' && (!empty($curDecRow['is_onboarded']) || $decPrev === 'onboarded'));
+                    if ($decSame) {
+                        $decErr = 'No change: ' . (trim((string)($repRow['candidate_name'] ?? '')) ?: 'the candidate') . ' is already ' . match ($decision) { 'reject' => 'Rejected', 'hold' => 'On Hold', default => 'Onboarded' } . '.';
+                    } elseif (in_array($decPrev, ['rejected', 'offer_declined'], true)) {
                         $decErr = 'This candidate is closed (' . ($decPrev === 'offer_declined' ? 'Offer Declined' : 'Rejected') . '). An Admin or Recruiter must reopen the candidate first.';
                     } elseif (!empty($curDecRow['is_onboarded']) || $decPrev === 'onboarded') {
                         $decErr = 'Already onboarded: this candidate is already marked Onboarded, so it cannot be ' . match ($decision) { 'hold' => 'put on hold', 'reject' => 'rejected', 'resume' => 'resumed', default => 'onboarded again' } . '.';
@@ -8986,9 +10987,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 ->execute([$isOnb, $decLabel, $onbNotes !== '' ? $onbNotes : null, $amId, $decision === 'hold' ? 1 : 0, $decision === 'hold' ? (($resCur['screening_status'] ?? null) ?: null) : null, $decision === 'hold' ? (($resCur['assessment_status'] ?? null) ?: null) : null, $reportId]);
                         }
                         if ($decLabel === 'rejected') {
-                            $pdoDec->prepare("UPDATE candidate_evaluation_reports SET closed_reason='Rejected by Account Manager', closed_level=NULL, closed_by_user_id=?, closed_at=NOW(), closed_prev_status=? WHERE id=?")->execute([$amId, $closedPrev, $reportId]);
+                            $fxClosedWhy = 'Rejected by Account Manager' . ($onbNotes !== '' ? ': ' . $onbNotes : '');
+                            $fxClosedWhy = function_exists('mb_substr') ? mb_substr($fxClosedWhy, 0, 120, 'UTF-8') : substr($fxClosedWhy, 0, 120);
+                            $pdoDec->prepare("UPDATE candidate_evaluation_reports SET closed_reason=?, closed_level=NULL, closed_by_user_id=?, closed_at=NOW(), closed_prev_status=? WHERE id=?")->execute([$fxClosedWhy, $amId, $closedPrev, $reportId]);
                         }
-                        record_audit('onboarding_decision', 'evaluation_report', $reportId, ['decision' => $decision === 'resume' ? 'resumed from hold' : $decLabel, 'previous' => $decPrev !== '' ? $decPrev : 'pending']);
+                        record_audit('onboarding_decision', 'evaluation_report', $reportId, ['decision' => $decision === 'resume' ? 'resumed from hold' : $decLabel, 'previous' => $decPrev !== '' ? $decPrev : 'pending'] + ($onbNotes !== '' && $decision !== 'resume' ? ['reason' => $onbNotes] : []));
+                        fixf_bump_version($pdoDec, 'candidate_evaluation_reports', $reportId);
                         $pdoDec->prepare('UPDATE assessment_invitations SET is_onboarded=?, onboarded_at=IF(?=1, NOW(), NULL) WHERE evaluation_report_id=?')
                             ->execute([$isOnb, $isOnb, $reportId]);
                         $pdoDec->prepare('UPDATE recruiter_notifications SET is_read=1 WHERE report_id=? AND user_id=?')
@@ -9021,7 +11025,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if (!$repRow) {
                 $flash = ['type' => 'error', 'message' => 'Evaluation report not found or access denied.'];
             } elseif ($decErr !== '') {
-                $flash = ['type' => 'error', 'message' => $decErr];
+                $flash = ['type' => !empty($decSame) ? 'info' : 'error', 'message' => $decErr];
                 if (!empty($_POST['return_to'])) {
                     $_SESSION['_flash'] = $flash;
                     header('Location: ' . route_url(safe_return_route($_POST['return_to'], 'reports', ['reports', 'dashboard'])));
@@ -9077,7 +11081,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $rName = trim((string)($recpUser['full_name'] ?? '')) ?: 'Team Member';
                     if ($rUid > 0) {
                         db()->prepare('INSERT INTO recruiter_notifications (user_id, invitation_id, report_id, type, title, message, candidate_name, job_title, created_at) VALUES (?,?,?,?,?,?,?,?,NOW())')
-                            ->execute([$rUid, (int)($repRow['invitation_id'] ?? 0) ?: null, $reportId, 'am_onboarding_decision', "Candidate {$decHuman}: {$candDisplay}", "{$amActorName} marked {$candDisplay} as {$decHuman} for {$roleDisplay}.", $candDisplay, $roleDisplay]);
+                            ->execute([$rUid, (int)($repRow['invitation_id'] ?? 0) ?: null, $reportId, 'am_onboarding_decision', "Candidate {$decHuman}: {$candDisplay}", "{$amActorName} marked {$candDisplay} as {$decHuman} for {$roleDisplay}." . ($decision === 'reject' && $onbNotes !== '' ? " Reason: {$onbNotes}" : ''), $candDisplay, $roleDisplay]);
                     }
                     if ($rMail !== '' && empty($notifiedEmails[$rMail])) {
                         $notifiedEmails[$rMail] = true;
@@ -9139,6 +11143,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $ivPost = is_array($_POST['iv'] ?? null) ? $_POST['iv'] : [];
         $toSave = [];
         $prevOk = true;
+        // CONC-06 / CONC-07: decide on locked, fresh data (lock order job -> report, as in am-onboarding-decision). The
+        // save is refused when the candidate changed after the form was loaded (row_version), so nothing is silently
+        // overwritten and a level removed meanwhile is never re-added by a stale form.
+        $ivTx = false;
+        if ($ivErr === '' && $repRow) {
+            db()->beginTransaction();
+            $ivTx = true;
+            db()->prepare('SELECT id FROM jd_uploads WHERE id=? FOR UPDATE')->execute([(int)($repRow['source_material_id'] ?? 0)]);
+            $ivErr = fixf_version_conflict(db(), 'candidate_evaluation_reports', $reportId, $_POST['row_version'] ?? null);
+        }
         $ivExisting = $repRow ? (load_report_interviews(db(), [$reportId])[$reportId] ?? []) : [];
         if ($ivErr === '') {
             foreach (interview_levels() as $lv) {
@@ -9171,6 +11185,14 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         break;
                     }
                 }
+                if ($changed && $st !== '' && $st !== 'On Hold' && !in_array($st, interview_removable_statuses(), true)) {
+                    // AM-06: a result (Selected / Rejected ...) only once the interview time has passed. On Hold is a scheduling state (the client can pause an upcoming interview), so it is allowed before the interview time.
+                    $resTs = strtotime($d . ' ' . $t);
+                    if ($resTs !== false && $resTs > time()) {
+                        $ivErr = "{$lv}: You can record a result after the interview time.";
+                        break;
+                    }
+                }
                 $toSave[$lv] = ['date' => $d, 'time' => $t, 'status' => $st, 'mode' => $md, 'details' => $mdet, 'old' => $old];
                 $prevOk = interview_level_passed($st);
             }
@@ -9180,11 +11202,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         if ($ivErr === '' && $offer !== '' && (!$l3Ok || !in_array($offer, offer_outcome_options(), true))) {
             $ivErr = $l3Ok ? 'Invalid offer outcome.' : 'Offer outcome can be recorded only after L3 is Selected.';
         }
-        $ivTx = false;
         if ($ivErr === '' && $l3Ok && $offer === 'Offer Accepted' && trim((string)($repRow['offer_status'] ?? '')) !== 'Offer Accepted') {
             // CONC-03: Offer Accepted fills a position; lock the job row and refuse when every vacancy is already filled.
-            db()->beginTransaction();
-            $ivTx = true;
+            if (!$ivTx) {
+                db()->beginTransaction();
+                $ivTx = true;
+            }
             $ivErr = job_vacancy_full_reason(db(), (int)($repRow['source_material_id'] ?? 0), $reportId, 'Offer Accepted');
             if ($ivErr !== '') {
                 db()->rollBack();
@@ -9192,6 +11215,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         }
         if ($ivErr !== '') {
+            if ($ivTx) {
+                db()->rollBack();
+                $ivTx = false;
+            }
             $flash = ['type' => 'error', 'message' => $ivErr];
         } else {
             $up = db()->prepare('INSERT INTO candidate_interviews (report_id, level, interview_date, interview_time, status, interview_mode, meeting_details, updated_by_user_id) VALUES (?,?,?,?,?,?,?,?) ON DUPLICATE KEY UPDATE interview_date=VALUES(interview_date), interview_time=VALUES(interview_time), status=VALUES(status), interview_mode=VALUES(interview_mode), meeting_details=VALUES(meeting_details), updated_by_user_id=VALUES(updated_by_user_id), removed_at=NULL, removed_by_user_id=NULL, removed_reason=NULL');
@@ -9207,6 +11234,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             if ($l3Ok) {
                 db()->prepare('UPDATE candidate_evaluation_reports SET offer_status=? WHERE id=?')->execute([$offer !== '' ? $offer : null, $reportId]);
             }
+            fixf_bump_version(db(), 'candidate_evaluation_reports', $reportId);
             if ($ivTx) {
                 db()->commit();
                 $ivTx = false;
@@ -9447,6 +11475,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $flash = ['type' => 'error', 'message' => 'Vacancies must be at least 1.'];
         } elseif (!in_array($editStatus, ['Open', 'Closed', 'Filled'], true)) {
             $flash = ['type' => 'error', 'message' => 'Invalid job status.'];
+        } elseif (in_array($editStatus, ['Open', 'Closed'], true) && strcasecmp((string)db()->query("SELECT COALESCE(NULLIF(job_status,''),'Open') FROM jd_uploads WHERE id=" . (int)$editSourceId)->fetchColumn(), $editStatus) !== 0) {
+            // AM-11: closing and reopening need a reason; they go through Close role / Reopen job.
+            $flash = ['type' => 'error', 'message' => 'To ' . ($editStatus === 'Open' ? 'reopen' : 'close') . ' the job role use the ' . ($editStatus === 'Open' ? 'Reopen job' : 'Close role') . ' action (a reason is required). Other changes were not saved.'];
         } elseif ($editText === '') {
             $flash = ['type' => 'error', 'message' => 'Job description text cannot be empty.'];
         } else {
@@ -9531,13 +11562,16 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $stmt = db()->prepare("SELECT ja.id, ja.source_material_id, ja.due_at, ja.assigned_to_user_id, j.role_or_topic, u.full_name, u.email FROM jd_assignments ja JOIN jd_uploads j ON j.id=ja.source_material_id JOIN users u ON u.id=ja.assigned_to_user_id WHERE ja.id=? AND j.user_id=? LIMIT 1");
                 $stmt->execute([$assignId, current_user()['id']]);
             }
-            if ($ar = $stmt->fetch()) {
+            $ar = $stmt->fetch();
+            $fxJobSt = $ar ? (string)db()->query("SELECT COALESCE(NULLIF(job_status,''),'Open') FROM jd_uploads WHERE id=" . (int)$ar['source_material_id'])->fetchColumn() : '';
+            if ($ar && in_array($fxJobSt, ['Closed', 'Filled'], true)) {
+                // AM-11: extending the SLA never changes the job status.
+                $flash = ['type' => 'error', 'message' => 'This job role is ' . $fxJobSt . '. Reopen the job first, then extend the SLA.'];
+            } elseif ($ar) {
                 $baseTs = max(time(), strtotime((string)($ar['due_at'] ?? '')) ?: time());
                 $newDue = date('Y-m-d H:i:s', $baseTs + $extendDays * 86400);
                 db()->prepare('UPDATE jd_assignments SET due_at=?, sla_reminder_sent_at=NULL, sla_overdue_sent_at=NULL WHERE id=?')
                     ->execute([$newDue, $assignId]);
-                db()->prepare("UPDATE jd_uploads SET job_status='Open' WHERE id=? AND job_status='Closed'")
-                    ->execute([(int)$ar['source_material_id']]);
                 $jobTitle = trim((string)($ar['role_or_topic'] ?? '')) ?: 'Job Role';
                 $dueLbl = date('M j, Y', strtotime($newDue));
                 db()->prepare('INSERT INTO recruiter_notifications (user_id,type,title,message,job_title,is_read) VALUES (?,?,?,?,?,0)')
@@ -9562,15 +11596,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         require_opportunity_manager_operations();
         $sourceId = (int)($_POST['source_material_id'] ?? 0);
         $nextStatus = trim((string)($_POST['job_status'] ?? ''));
+        $tjReason = trim((string)preg_replace('/\s+/u', ' ', (string)($_POST['status_reason'] ?? '')));
+        $tjReason = function_exists('mb_substr') ? mb_substr($tjReason, 0, 500, 'UTF-8') : substr($tjReason, 0, 500);
         if ($sourceId > 0 && in_array($nextStatus, ['Open', 'Closed', 'Filled'], true)) {
-            if (role_allows(['admin'])) {
-                db()->prepare('UPDATE jd_uploads SET job_status=? WHERE id=?')
-                    ->execute([$nextStatus, $sourceId]);
+            // AM-05 / AM-11: Close role and Reopen job need a reason (stored, audited); AM of the organisation or Admin.
+            $tjSt = db()->prepare("SELECT id, role_or_topic, job_ref_code, user_id, organization_name, COALESCE(NULLIF(job_status,''),'Open') AS job_status FROM jd_uploads WHERE id=? LIMIT 1");
+            $tjSt->execute([$sourceId]);
+            $tjRow = $tjSt->fetch();
+            $tjOrg = trim((string)($tjRow['organization_name'] ?? ''));
+            $tjAllowed = $tjRow && (role_allows(['admin']) || (int)$tjRow['user_id'] === (int)current_user()['id']
+                || (role_allows(['account_manager']) && $tjOrg !== '' && strcasecmp($tjOrg, trim((string)(current_user()['organization_name'] ?? ''))) === 0));
+            $tjTitle = $tjRow ? (trim((string)$tjRow['role_or_topic']) ?: 'Job role') : '';
+            if (!$tjAllowed) {
+                $flash = ['type' => 'error', 'message' => 'Job role not found or access denied.'];
+            } elseif (strcasecmp((string)$tjRow['job_status'], $nextStatus) === 0) {
+                $flash = ['type' => 'info', 'message' => "No change: {$tjTitle} is already {$nextStatus}."];
+            } elseif ($nextStatus !== 'Filled' && (function_exists('mb_strlen') ? mb_strlen($tjReason, 'UTF-8') : strlen($tjReason)) < 5) {
+                $flash = ['type' => 'error', 'message' => 'Enter the reason for ' . ($nextStatus === 'Open' ? 'reopening' : 'closing') . ' the job role (at least 5 characters).'];
             } else {
-                db()->prepare('UPDATE jd_uploads SET job_status=? WHERE id=? AND user_id=?')
-                    ->execute([$nextStatus, $sourceId, current_user()['id']]);
+                $tjUpd = db()->prepare("UPDATE jd_uploads SET job_status=?, status_reason=?, status_changed_by=?, status_changed_at=NOW() WHERE id=? AND COALESCE(NULLIF(job_status,''),'Open')=?");
+                $tjUpd->execute([$nextStatus, $tjReason !== '' ? $tjReason : null, (int)current_user()['id'], $sourceId, (string)$tjRow['job_status']]);
+                if ($tjUpd->rowCount() === 0) {
+                    $flash = ['type' => 'error', 'message' => 'The job role was changed by someone else in the meantime. Reload to see the latest.'];
+                } else {
+                    record_audit($nextStatus === 'Open' ? 'job_reopened' : 'job_status_changed', 'jd_upload', $sourceId, ['target' => $tjTitle . ($tjRow['job_ref_code'] ? ' (' . $tjRow['job_ref_code'] . ')' : ''), 'from' => (string)$tjRow['job_status'], 'to' => $nextStatus, 'reason' => $tjReason]);
+                    $flash = ['type' => 'success', 'message' => $nextStatus === 'Open' ? "Job role {$tjTitle} reopened (was {$tjRow['job_status']})." : "Job role {$tjTitle} status updated to {$nextStatus}."];
+                }
             }
-            $flash = ['type' => 'success', 'message' => 'Job role status updated to ' . $nextStatus . '.'];
         }
     } elseif ($postAction === 'mark-notifications-read') {
         require_login();
@@ -9696,7 +11748,7 @@ function render_dashboard_notification_bell(PDO $db, int $uid): void {
     echo '<span id="notifBellCount" class="notif-bell-count"'.($unread === 0 ? ' style="background:#64748b"' : '').'>'.$unread.'</span>';
     echo '</button>';
     echo '<div id="notifDropdown" class="notif-dropdown" style="display:none;position:absolute;top:calc(100% + 8px);right:0;z-index:1200">';
-    echo '<div class="notif-dropdown-header"><strong style="font-size:13.5px">Candidate Selection Notifications</strong><div class="table-actions">';
+    echo '<div class="notif-dropdown-header"><strong style="font-size:13.5px">Notifications</strong><div class="table-actions">';
     if ($unread > 0) {
         echo '<form method="post" style="margin:0"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="mark-notifications-read"><button type="submit" class="secondary btn-sm">Mark all read</button></form>';
     }
@@ -9709,7 +11761,7 @@ function render_dashboard_notification_bell(PDO $db, int $uid): void {
             $isUnread = empty($nRow['is_read']);
             echo '<div class="notif-dropdown-item'.($isUnread ? ' unread' : '').'">';
             echo '<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><strong style="font-size:13px">'.e((string)$nRow['title']).'</strong>'.($isUnread ? '<span class="badge">New</span>' : '').(!empty($nRow['job_title']) ? '<span class="badge" style="background:#eef2ff!important;color:#3730a3!important">'.e((string)$nRow['job_title']).'</span>' : '').'</div>';
-            echo '<div class="muted small" style="margin-top:4px">'.e((string)$nRow['message']).'</div>';
+            echo '<div class="muted small" style="margin-top:4px">'.e((string)$nRow['message']).'</div>'.render_notification_context($db, $nRow);
             if (!empty($nRow['report_id']) || $isUnread) {
                 echo '<div class="table-actions" style="margin-top:8px">';
                 if (!empty($nRow['report_id'])) {
@@ -9750,9 +11802,9 @@ function layout_start(string $title, string $action): void {
             'onboarding-feedback' => 'pg-onboarding-feedback',
             default => 'pg-' . preg_replace('/[^a-z0-9_-]/i', '-', $action),
         };
-        echo '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><base href="'.e(app_base_path().'/').'"><title>Hirenza - '.e($title).'</title><link rel="icon" type="image/svg+xml" href="assets/hirenza-icon-color.svg?v='.$icoVer.'"><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Open+Sans:wght@400;600;700&display=swap"><link rel="stylesheet" href="css/tokens.css?v='.$tokVer.'"><link rel="stylesheet" href="css/components.css?v='.$cmpVer.'"><link rel="stylesheet" href="css/app-shell.css?v='.$shlVer.'"><link rel="stylesheet" href="css/app-v3.css?v='.$v3Ver.'"><link rel="stylesheet" href="css/app-v3-extras.css?v='.$extVer.'">'.custom_validation_js().'</head><body>';
+        echo '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><base href="'.e(app_base_path().'/').'"><title>Hirenza - '.e($title).'</title><link rel="icon" type="image/svg+xml" href="assets/hirenza-icon-color.svg?v='.$icoVer.'"><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Open+Sans:wght@400;600;700&display=swap"><link rel="stylesheet" href="css/tokens.css?v='.$tokVer.'"><link rel="stylesheet" href="css/components.css?v='.$cmpVer.'"><link rel="stylesheet" href="css/app-shell.css?v='.$shlVer.'"><link rel="stylesheet" href="css/app-v3.css?v='.$v3Ver.'"><link rel="stylesheet" href="css/app-v3-extras.css?v='.$extVer.'"><link rel="stylesheet" href="css/responsive.css?v='.(int)@filemtime(__DIR__ . '/css/responsive.css').'">'.custom_validation_js().'</head><body>';
         echo '<script>(function(){try{if(localStorage.getItem("hz_sidebar_collapsed")==="1")document.body.classList.add("sidebar-collapsed");}catch(_e){}})();</script>';
-        echo '<div class="hz-root ap v3 '.e($pgClass).'"><aside class="sb sidebar"><div class="sb-head"><a class="sb-logo" href="'.e(route_url($action)).'" aria-label="Hirenza — Where Talent Meets Intelligence."><img class="sb-full" src="assets/hirenza-logo-white.svg?v='.$wLogoVer.'" alt="Hirenza — Where Talent Meets Intelligence."><img class="sb-ico" src="assets/hirenza-icon-white.svg?v='.$wIcoVer.'" alt="Hirenza"></a><button type="button" id="sidebarCollapseBtn" class="sb-toggle-btn" title="Collapse / Expand Sidebar" aria-label="Toggle Sidebar" onclick="toggleHzSidebar()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/></svg></button></div><nav aria-label="Main">';
+        echo '<div class="hz-root ap v3 '.e($pgClass).'"><aside class="sb sidebar"><div class="sb-head"><a class="sb-logo" href="'.e(route_url($action)).'" aria-label="Hirenza — Where Talent Meets Intelligence."><img class="sb-full" src="assets/hirenza-logo-white.svg?v='.$wLogoVer.'" alt="Hirenza — Where Talent Meets Intelligence."><img class="sb-ico" src="assets/hirenza-icon-white.svg?v='.$wIcoVer.'" alt="Hirenza"></a><button type="button" id="sidebarCollapseBtn" class="sb-toggle-btn" title="Menu" aria-label="Toggle menu" aria-expanded="false" onclick="if(window.matchMedia&amp;&amp;window.matchMedia(&quot;(max-width: 720px)&quot;).matches){this.setAttribute(&quot;aria-expanded&quot;,document.body.classList.toggle(&quot;sb-mobile-open&quot;)?&quot;true&quot;:&quot;false&quot;);}else{toggleHzSidebar();}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/></svg></button></div><nav aria-label="Main">';
         if ($role === 'candidate') {
             echo '<div class="sb-g">Candidate Workspace</div>';
             echo render_am_v3_nav_link('candidate-dashboard', 'Dashboard', $action, 'dashboard');
@@ -9773,6 +11825,8 @@ function layout_start(string $title, string $action): void {
             echo render_am_v3_nav_link('user-management', 'User Management', $action, 'users');
             echo render_am_v3_nav_link('client-master', 'Clients', $action, 'opportunity');
             echo render_am_v3_nav_link('audit-log', 'Audit Log', $action, 'checklist');
+            echo render_am_v3_nav_link('master-lists', 'Master lists', $action, 'dimensions');
+            echo render_am_v3_nav_link('notifications', 'Notifications', $action, 'notifications');
         } elseif ($role === 'account_manager') {
             echo '<div class="sb-g">Executive Suite</div>';
             echo render_am_v3_nav_link('admin-dashboard', 'Executive Dashboard', $action, 'dashboard');
@@ -9797,7 +11851,7 @@ function layout_start(string $title, string $action): void {
                 echo '<div class="sb-g">Recruitment Workspace</div>';
             }
             $inMatchSubmenu = in_array($action, ['match', 'assessment', 'reports'], true);
-            echo render_am_v3_nav_link('dashboard', $role === 'hr' ? 'Recruiter Dashboard' : 'Dashboard', $action, 'dashboard');
+            echo render_am_v3_nav_link('dashboard', recruitment_dashboard_label((string)$role), $action, 'dashboard');
             echo render_am_v3_nav_link('match', 'Job Match', $action, 'view', $action === 'match', ($inMatchSubmenu && $action !== 'match') ? 'sb-parent-active' : '');
             echo '<div class="sb-sub" role="group" aria-label="Job Match submenus">';
             echo render_am_v3_nav_link('assessment', 'Candidate Assessment', $action, 'checklist', $action === 'assessment', 'sb-i--sub');
@@ -9835,8 +11889,8 @@ function layout_start(string $title, string $action): void {
                 'generate' => 'Configure role-specific questions, difficulty, duration, and scoring parameters.',
                 'assessment' => 'Create assessment links, manage candidate invitations, or submit evaluations on behalf of candidates.',
                 'reports' => 'Review evaluated candidate assessments, select profiles, and inspect full reports.',
-                'candidate-reports' => 'Review your completed assessment results and evaluation feedback.',
-                'candidate-dashboard' => 'Your assessment progress and overall recommendation summary.',
+                'candidate-reports' => 'Your submitted assessments and overall scores.',
+                'candidate-dashboard' => 'Your applications, assessments and next steps.',
                 'candidate-assessments' => 'View and complete assessment invitations assigned to your account.',
                 'notifications' => 'Recent pipeline alerts, candidate selections, and SLA reminders.',
                 'admin-dashboard' => 'Executive overview of team hiring, SLA compliance, and outcomes.',
@@ -9846,6 +11900,7 @@ function layout_start(string $title, string $action): void {
                 'user-management' => 'Add staff users, change roles, deactivate accounts and reset passwords.',
                 'client-master' => 'Client master list and the per-client "client interviews required" setting.',
                 'audit-log' => 'Who changed what: users, roles, passwords, clients, candidate closures and reopens.',
+                'master-lists' => 'Dropdown values used across Hirenza: job priorities, time limits, CTC ranges, notice periods, shifts, cities and interview modes.',
                 'closed-candidates' => 'Rejected and Offer Declined candidates. Reopen with a reason when needed.',
                 'profile' => 'Manage your profile details and avatar.',
                 'change-password' => 'Update your password following Hirenza security requirements.',
@@ -9909,7 +11964,7 @@ function layout_start(string $title, string $action): void {
             echo render_nav_link('yearly-performance', 'Performance', $action, 'calendar');
             echo '<div class="nav-group-title">Recruitment Workspace</div>';
         }
-        echo render_nav_link('dashboard', $role === 'hr' ? 'Recruiter Dashboard' : 'Dashboard', $action, 'dashboard');
+        echo render_nav_link('dashboard', recruitment_dashboard_label((string)$role), $action, 'dashboard');
         echo render_nav_link('match', 'Job Match', $action, 'match');
         echo render_nav_link('assessment', 'Candidate Assessment', $action, 'assessment');
         echo render_nav_link('reports', 'Evaluation Reports', $action, 'reports');
@@ -9958,7 +12013,8 @@ function layout_end(): void {
         echo '</div></div>';
         $timeoutUrl = route_url('session-timeout', ['ajax' => 1]);
         $loginUrl = route_url('login');
-        echo '<script>(function(){var timeoutMs='.(int)$timeoutMs.',storageKey="ta_last_activity_'.(int)$uid.'",modal=document.getElementById("sessionExpiredModal"),okBtn=document.getElementById("sessionExpiredOkBtn"),expired=false,lastWrite=0,lastActivity=Date.now();try{localStorage.setItem(storageKey,String(lastActivity));}catch(_e){}function markActivity(){if(expired)return;var now=Date.now();lastActivity=now;if(now-lastWrite>=1000){lastWrite=now;try{localStorage.setItem(storageKey,String(now));}catch(_e){}}}function triggerExpired(){if(expired)return;expired=true;clearInterval(timer);fetch('.json_encode($timeoutUrl).',{method:"GET",credentials:"same-origin"}).catch(function(){});if(modal){modal.classList.add("open");}if(okBtn){okBtn.focus();}}function checkIdle(){if(expired)return;var now=Date.now();try{var shared=Number(localStorage.getItem(storageKey)||"0");if(shared>lastActivity)lastActivity=shared;}catch(_e){}if(now-lastActivity>=timeoutMs){triggerExpired();}}["mousemove","mousedown","keydown","scroll","touchstart","click","input","change"].forEach(function(evt){document.addEventListener(evt,markActivity,{passive:true,capture:true});});window.addEventListener("storage",function(e){if(e.key===storageKey&&e.newValue){var t=Number(e.newValue);if(t>lastActivity)lastActivity=t;}});window.addEventListener("focus",checkIdle);document.addEventListener("visibilitychange",function(){if(!document.hidden)checkIdle();});document.addEventListener("keydown",function(e){if(expired&&e.key==="Escape"){e.preventDefault();}},true);if(okBtn){okBtn.addEventListener("click",function(){window.location.href='.json_encode($loginUrl).';});}var timer=setInterval(checkIdle,5000);})();</script>';
+        echo '<div id="sessionWarnModal" class="modal-backdrop" role="alertdialog" aria-modal="true" aria-labelledby="sessionWarnTitle" style="z-index:9998"><div class="modal-dialog" style="width:min(440px,100%)"><div class="modal-header"><h3 id="sessionWarnTitle" style="font-weight:700">Are you still there?</h3></div><div class="modal-body"><p style="margin:0;color:#334155">You will be signed out in <strong><span id="sessionWarnSecs">120</span> seconds</strong> because of inactivity. Anything not saved on this page would be lost.</p></div><div class="modal-footer"><button type="button" id="sessionStayBtn" class="btn-sm">Stay signed in</button></div></div></div>';
+        echo '<script>(function(){var timeoutMs='.(int)$timeoutMs.',warnMs=120000,pingEvery=300000,storageKey="ta_last_activity_'.(int)$uid.'",pingKey="ta_last_ping_'.(int)$uid.'",keepUrl='.json_encode(route_url('keep-alive')).',timeoutUrl='.json_encode($timeoutUrl).',loginUrl='.json_encode($loginUrl).';var modal=document.getElementById("sessionExpiredModal"),okBtn=document.getElementById("sessionExpiredOkBtn"),warnModal=document.getElementById("sessionWarnModal"),stayBtn=document.getElementById("sessionStayBtn"),warnSecs=document.getElementById("sessionWarnSecs");var expired=false,warned=false,pinging=false,lastWrite=0,lastActivity=Date.now(),lastPing=Date.now(),timer=null;function rdNum(k){try{return Number(localStorage.getItem(k)||"0");}catch(_e){return 0;}}function wrNum(k,v){try{localStorage.setItem(k,String(v));}catch(_e){}}wrNum(storageKey,lastActivity);wrNum(pingKey,lastPing);function sync(){var a=rdNum(storageKey),p=rdNum(pingKey);if(a>lastActivity)lastActivity=a;if(p>lastPing)lastPing=p;}function hideWarn(){warned=false;if(warnModal)warnModal.classList.remove("open");}function triggerExpired(serverSaid){if(expired)return;expired=true;if(timer)clearInterval(timer);hideWarn();if(!serverSaid){fetch(timeoutUrl,{method:"GET",credentials:"same-origin"}).catch(function(){});}if(modal){modal.classList.add("open");}if(okBtn){okBtn.focus();}}function ping(){if(expired||pinging)return;pinging=true;lastPing=Date.now();wrNum(pingKey,lastPing);fetch(keepUrl,{method:"GET",credentials:"same-origin",cache:"no-store",headers:{"Accept":"application/json"}}).then(function(r){pinging=false;if(r.status===401)triggerExpired(true);}).catch(function(){pinging=false;});}function markActivity(){if(expired)return;var now=Date.now();lastActivity=now;if(now-lastWrite>=1000){lastWrite=now;wrNum(storageKey,now);}if(warned){hideWarn();ping();return;}if(now-lastPing>=pingEvery)ping();}function checkIdle(){if(expired)return;var now=Date.now();sync();var idle=now-lastActivity;if(idle>=timeoutMs){triggerExpired(false);return;}if(lastActivity>lastPing&&now-lastPing>=pingEvery)ping();if(idle>=timeoutMs-warnMs){if(!warned){warned=true;if(warnModal)warnModal.classList.add("open");if(stayBtn)stayBtn.focus();}if(warnSecs)warnSecs.textContent=String(Math.max(0,Math.ceil((timeoutMs-idle)/1000)));}else if(warned){hideWarn();}}["mousemove","mousedown","keydown","scroll","touchstart","click","input","change"].forEach(function(evt){document.addEventListener(evt,markActivity,{passive:true,capture:true});});window.addEventListener("storage",function(e){if(e.key===storageKey||e.key===pingKey)sync();});window.addEventListener("focus",checkIdle);document.addEventListener("visibilitychange",function(){if(!document.hidden)checkIdle();});document.addEventListener("keydown",function(e){if(expired&&e.key==="Escape"){e.preventDefault();}},true);if(stayBtn){stayBtn.addEventListener("click",function(){lastActivity=Date.now();wrNum(storageKey,lastActivity);hideWarn();ping();});}if(okBtn){okBtn.addEventListener("click",function(){window.location.href=loginUrl;});}timer=setInterval(checkIdle,1000);})();(function(){var maxPost='.hz_ini_bytes((string)ini_get('post_max_size')).',maxFile='.hz_ini_bytes((string)ini_get('upload_max_filesize')).',msg='.json_encode(upload_too_large_message()).',mb='.upload_limit_mb().';function sizeOf(inp){var t=0,big=false;if(inp&&inp.files){for(var i=0;i<inp.files.length;i++){t+=inp.files[i].size;if(maxFile>0&&inp.files[i].size>maxFile)big=true;}}return{t:t,big:big};}document.querySelectorAll(\'input[type="file"]\').forEach(function(inp){var n=document.createElement("div");n.className="small muted hz-max-size-note";n.textContent="Maximum file size: "+mb+" MB";var p=inp.parentNode;if(!p)return;if(p.classList&&p.classList.contains("upload-drop")){p.appendChild(n);}else{inp.insertAdjacentElement("afterend",n);}});document.addEventListener("change",function(e){var t=e.target;if(!t||t.type!=="file")return;var s=sizeOf(t);if(s.big||(maxPost>0&&s.t>maxPost)){alert(msg);try{t.value="";}catch(_e){}}},true);document.addEventListener("submit",function(e){var f=e.target;if(!f||!f.querySelectorAll)return;var tot=0,big=false;f.querySelectorAll(\'input[type="file"]\').forEach(function(i){var s=sizeOf(i);tot+=s.t;big=big||s.big;});if(big||(maxPost>0&&tot>maxPost)){e.preventDefault();e.stopImmediatePropagation();alert(msg);}},true);})();</script>';
     }
     if (is_am_v3_layout()) {
         echo '</div>';
@@ -10055,6 +12111,7 @@ if ($action === 'login' || $action === 'register' || $action === 'forgot' || $ac
         echo '<div class="au__row"><label class="hz-choice"><input class="hz-choice__box" type="checkbox"><span>Remember me</span></label><a class="lnk body" href="'.e(route_url('forgot')).'">Forgot password?</a></div>';
         echo '<button type="submit" class="hz-btn hz-btn--primary hz-btn--lg au__full">Sign in</button></form>';
         echo '<script>["loginEmail","loginPassword"].forEach(function(id){var el=document.getElementById(id);if(el)el.addEventListener("input",function(){el.classList.remove("hz-input--error");});});attachCustomValidation(document.getElementById("loginForm"),[{id:"loginEmail",errId:"loginEmailError",validate:function(v){var s=v.trim();if(!s)return "Email is required.";if(!TA_EMAIL_RX.test(s))return "Enter a valid email address.";return "";}},{id:"loginPassword",errId:"loginPasswordError",validate:function(v){return v===""?"Password is required.":"";}}]);</script>';
+        echo '<p class="body au__alt">New candidate? <a class="lnk" href="'.e(route_url('register')).'">Create an account</a></p>';
         echo '<p class="body-sm au__note">Candidate? Sign in with the login details from your assessment invitation email.</p>';
         if (!admin_account_exists()) {
             echo '<p class="body-sm au__note">First-time installation? <a class="lnk" href="'.e(route_url('setup')).'">Create the first Admin</a>.</p>';
@@ -10066,7 +12123,7 @@ if ($action === 'login' || $action === 'register' || $action === 'forgot' || $ac
         echo '<div class="au__two"><div class="hz-field"><label class="hz-field__label" for="setupName">Full name<span class="hz-field__req" aria-hidden="true">*</span></label><input class="hz-input" id="setupName" name="full_name" type="text" maxlength="150" value="'.e((string)($_POST['full_name'] ?? '')).'" required></div>';
         echo '<div class="hz-field"><label class="hz-field__label" for="setupOrg">Organization</label><input class="hz-input" id="setupOrg" name="organization_name" type="text" maxlength="150" value="'.e((string)($_POST['organization_name'] ?? '')).'"></div></div>';
         echo '<div class="hz-field"><label class="hz-field__label" for="setupEmail">Admin email<span class="hz-field__req" aria-hidden="true">*</span></label><input class="hz-input" id="setupEmail" name="email" type="email" maxlength="190" value="'.e((string)($_POST['email'] ?? '')).'" autocomplete="username" required></div>';
-        echo '<div class="hz-field"><label class="hz-field__label" for="setupPw">Password<span class="hz-field__req" aria-hidden="true">*</span></label><input class="hz-input" id="setupPw" name="password" type="password" autocomplete="new-password" required><span class="body-sm" style="color:#6F6B7D">16+ characters with uppercase, lowercase, a number and a special character.</span></div>';
+        echo '<div class="hz-field"><label class="hz-field__label" for="setupPw">Password<span class="hz-field__req" aria-hidden="true">*</span></label><input class="hz-input" id="setupPw" name="password" type="password" autocomplete="new-password" required><span class="body-sm" style="color:#6F6B7D">'.e(password_policy_hint()).'</span></div>';
         echo '<div class="hz-field"><label class="hz-field__label" for="setupPw2">Confirm password<span class="hz-field__req" aria-hidden="true">*</span></label><input class="hz-input" id="setupPw2" name="confirm_password" type="password" autocomplete="new-password" required></div>';
         echo '<button type="submit" class="hz-btn hz-btn--primary hz-btn--lg au__full">Create Admin</button></form>';
     } elseif ($action === 'register') {
@@ -10079,9 +12136,10 @@ if ($action === 'login' || $action === 'register' || $action === 'forgot' || $ac
         echo '</div>';
         echo '<div class="hz-field"><label class="hz-field__label" for="registerEmail">Email<span class="hz-field__req" aria-hidden="true">*</span><span class="hz-sr-only"> (required)</span></label><input class="hz-input" id="registerEmail" name="email" type="email" inputmode="email" value="'.e((string)($_POST['email'] ?? '')).'" placeholder="Enter your work email" autocomplete="email" required><span id="registerEmailError" class="hz-field__error field-error" role="alert" style="display:none"></span></div>';
         echo '<input type="hidden" name="portal" value="candidate">';
-        echo '<div class="hz-field"><label class="hz-field__label" for="registerPassword">Password<span class="hz-field__req" aria-hidden="true">*</span><span class="hz-sr-only"> (required)</span></label><div class="pw"><input class="hz-input" id="registerPassword" name="password" type="password" placeholder="Create a password" autocomplete="new-password" required><button type="button" class="pw__btn hz-focusable" onclick="togglePasswordField(\'registerPassword\', this)" aria-label="Show password">'.$eyeOpenSvg.'</button></div><span class="hz-field__help">Use at least 6 characters.</span><span id="registerPasswordError" class="hz-field__error field-error" role="alert" style="display:none"></span></div>';
+        echo '<div class="hz-field"><label class="hz-field__label" for="registerPassword">Password<span class="hz-field__req" aria-hidden="true">*</span><span class="hz-sr-only"> (required)</span></label><div class="pw"><input class="hz-input" id="registerPassword" name="password" type="password" placeholder="Create a password" autocomplete="new-password" required><button type="button" class="pw__btn hz-focusable" onclick="togglePasswordField(\'registerPassword\', this)" aria-label="Show password">'.$eyeOpenSvg.'</button></div><span class="hz-field__help">'.e(password_policy_hint()).'</span><span id="registerPasswordError" class="hz-field__error field-error" role="alert" style="display:none"></span></div>';
+        echo '<div class="hz-field"><label class="hz-field__label" for="registerConfirm">Confirm password<span class="hz-field__req" aria-hidden="true">*</span><span class="hz-sr-only"> (required)</span></label><div class="pw"><input class="hz-input" id="registerConfirm" name="confirm_password" type="password" placeholder="Re-enter the password" autocomplete="new-password" required><button type="button" class="pw__btn hz-focusable" onclick="togglePasswordField(\'registerConfirm\', this)" aria-label="Show password">'.$eyeOpenSvg.'</button></div><span id="registerConfirmError" class="hz-field__error field-error" role="alert" style="display:none"></span></div>';
         echo '<button type="submit" class="hz-btn hz-btn--primary hz-btn--lg au__full">Create account</button></form>';
-        echo '<script>attachCustomValidation(document.getElementById("registerForm"),[{id:"registerEmail",errId:"registerEmailError",validate:function(v){var s=v.trim();if(!s)return "Email is required.";if(!TA_EMAIL_RX.test(s))return "Enter a valid email address.";return "";}},{id:"registerPassword",errId:"registerPasswordError",validate:function(v){if(!v)return "Password is required.";if(v.length<6)return "Password must be at least 6 characters.";return "";}}]);</script>';
+        echo '<script>attachCustomValidation(document.getElementById("registerForm"),[{id:"registerEmail",errId:"registerEmailError",validate:function(v){var s=v.trim();if(!s)return "Email is required.";if(!TA_EMAIL_RX.test(s))return "Enter a valid email address.";return "";}},{id:"registerPassword",errId:"registerPasswordError",validate:function(v){if(!v)return "Password is required.";if(!('.password_policy_js_cond().'))return '.json_encode(password_policy_error()).';return "";}},{id:"registerConfirm",errId:"registerConfirmError",validate:function(v){if(!v)return "Please confirm your password.";var n=document.getElementById("registerPassword");if(n&&v!==n.value)return "Password and confirm password do not match.";return "";}}]);</script>';
         echo '<p class="body au__alt">Already have an account? <a class="lnk" href="'.e(route_url('login')).'">Sign in</a></p>';
     } else {
         $successEmail = $_SESSION['pw_reset_success'] ?? null;
@@ -10125,10 +12183,10 @@ if ($action === 'login' || $action === 'register' || $action === 'forgot' || $ac
             } else {
                 echo '<h1 class="h1 au__title">Set a new password</h1><p class="body-lg au__sub">Choose a new password for <strong>'.e((string)$resetState['email']).'</strong>.</p>';
                 echo '<form id="forgotResetForm" class="au__form" method="post" novalidate><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="forgot-set-password">';
-                echo '<div class="hz-field"><label class="hz-field__label" for="resetNewPassword">New password<span class="hz-field__req" aria-hidden="true">*</span><span class="hz-sr-only"> (required)</span></label><div class="pw"><input class="hz-input" id="resetNewPassword" name="new_password" type="password" placeholder="Enter a new password" autocomplete="new-password" required><button type="button" class="pw__btn hz-focusable" onclick="togglePasswordField(\'resetNewPassword\', this)" aria-label="Show password">'.$eyeOpenSvg.'</button></div><span class="hz-field__help">Use at least 6 characters.</span><span id="resetNewPasswordError" class="hz-field__error field-error" role="alert" style="display:none"></span></div>';
+                echo '<div class="hz-field"><label class="hz-field__label" for="resetNewPassword">New password<span class="hz-field__req" aria-hidden="true">*</span><span class="hz-sr-only"> (required)</span></label><div class="pw"><input class="hz-input" id="resetNewPassword" name="new_password" type="password" placeholder="Enter a new password" autocomplete="new-password" required><button type="button" class="pw__btn hz-focusable" onclick="togglePasswordField(\'resetNewPassword\', this)" aria-label="Show password">'.$eyeOpenSvg.'</button></div><span class="hz-field__help">'.e(password_policy_hint()).'</span><span id="resetNewPasswordError" class="hz-field__error field-error" role="alert" style="display:none"></span></div>';
                 echo '<div class="hz-field"><label class="hz-field__label" for="resetConfirmPassword">Confirm password<span class="hz-field__req" aria-hidden="true">*</span><span class="hz-sr-only"> (required)</span></label><div class="pw"><input class="hz-input" id="resetConfirmPassword" name="confirm_password" type="password" placeholder="Re-enter the new password" autocomplete="new-password" required><button type="button" class="pw__btn hz-focusable" onclick="togglePasswordField(\'resetConfirmPassword\', this)" aria-label="Show password">'.$eyeOpenSvg.'</button></div><span id="resetConfirmPasswordError" class="hz-field__error field-error" role="alert" style="display:none"></span></div>';
                 echo '<button type="submit" class="hz-btn hz-btn--primary hz-btn--lg au__full">Reset password</button></form>';
-                echo '<script>attachCustomValidation(document.getElementById("forgotResetForm"),[{id:"resetNewPassword",errId:"resetNewPasswordError",validate:function(v){if(!v)return "New password is required.";if(v.length<6)return "Password must be at least 6 characters.";return "";}},{id:"resetConfirmPassword",errId:"resetConfirmPasswordError",validate:function(v){if(!v)return "Please confirm your new password.";var n=document.getElementById("resetNewPassword");if(n&&v!==n.value)return "New password and confirm password do not match.";return "";}}]);</script>';
+                echo '<script>attachCustomValidation(document.getElementById("forgotResetForm"),[{id:"resetNewPassword",errId:"resetNewPasswordError",validate:function(v){if(!v)return "New password is required.";if(!('.password_policy_js_cond().'))return '.json_encode(password_policy_error()).';return "";}},{id:"resetConfirmPassword",errId:"resetConfirmPasswordError",validate:function(v){if(!v)return "Please confirm your new password.";var n=document.getElementById("resetNewPassword");if(n&&v!==n.value)return "New password and confirm password do not match.";return "";}}]);</script>';
                 echo '<div class="au__row" style="margin-top:16px"><a class="lnk body" href="'.e(route_url('forgot', ['reset' => 1])).'">Start over</a><a class="lnk body" href="'.e(route_url('login')).'">Back to sign in</a></div>';
             }
         }
@@ -10315,9 +12373,9 @@ function render_recruiter_hr_dashboard(PDO $db, int $uid): void {
         $params[] = $filterAssess;
     }
     if ($filterQual === 'qualified') {
-        $where[] = "(LOWER(COALESCE(r.screening_status,'')) != 'rejected' AND (m.match_score IS NULL OR m.match_score >= 50))";
+        $where[] = "(LOWER(COALESCE(r.screening_status,'')) != 'rejected' AND (m.match_score IS NULL OR m.match_score > 50))";
     } elseif ($filterQual === 'rejected') {
-        $where[] = "(LOWER(COALESCE(r.screening_status,'')) = 'rejected' OR m.match_score < 50)";
+        $where[] = "(LOWER(COALESCE(r.screening_status,'')) = 'rejected' OR m.match_score <= 50)";
     }
 
     $subSql = 'SELECT r.*, j.role_or_topic, j.extracted_text AS jd_extracted_text, m.id AS latest_match_id, m.match_score, m.base_match_score, m.linkedin_penalty, m.score_breakdown, m.matched_skills, m.skill_gaps, m.seniority_assessment, i.id AS invitation_id, i.evaluation_report_id, i.status AS invitation_status FROM candidate_resumes r JOIN jd_uploads j ON j.id = r.source_material_id LEFT JOIN job_match_results m ON m.id = (SELECT MAX(id) FROM job_match_results WHERE candidate_resume_id = r.id) LEFT JOIN assessment_invitations i ON i.id = (SELECT MAX(id) FROM assessment_invitations WHERE candidate_resume_id = r.id) WHERE ' . implode(' AND ', $where) . ' ORDER BY r.id DESC';
@@ -10336,8 +12394,10 @@ function render_recruiter_hr_dashboard(PDO $db, int $uid): void {
         }
     }
 
-    $cntQualifiedAll = count(array_filter($subRows, static fn(array $r): bool => strtolower(trim((string)($r['screening_status'] ?? ''))) !== 'rejected' && ($r['match_score'] === null || (float)$r['match_score'] >= 50.0)));
-    $cntRejectedAll = count($subRows) - $cntQualifiedAll;
+    // REC-07 / HR-02: KPIs, the All Submissions button and each job row use one definition and scope (recruiter_dashboard_counts).
+    $dashCounts = recruiter_dashboard_counts($db, $uid);
+    $cntQualifiedAll = $dashCounts['qualified'];
+    $cntRejectedAll = $dashCounts['rejected'];
 
     if ($assignedJobs) {
         $totalUploads = 0; $totalBulk = 0; $totalShortlisted = 0;
@@ -10346,12 +12406,13 @@ function render_recruiter_hr_dashboard(PDO $db, int $uid): void {
             $totalBulk += (int)$aj['my_bulk_uploads'];
             $totalShortlisted += (int)$aj['my_shortlisted'];
         }
-        $cntCompletedAll = count(array_filter($subRows, static fn(array $r): bool => in_array((string)($r['assessment_status'] ?? ''), ['Completed', 'Passed'], true)));
+        $cntCompletedAll = $dashCounts['completed'];
         echo '<div class="stats">';
         echo '<div class="card stat hz-card-link" role="button" tabindex="0" onclick="document.getElementById(\'assignedJobsList\').scrollIntoView({behavior:\'smooth\',block:\'start\'})" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();this.click();}"><span class="muted small">Assigned Jobs</span><strong>'.count($assignedJobs).'</strong></div>';
-        echo '<a class="card stat hz-card-link" href="'.e(route_url('submitted-resumes')).'"><span class="muted small">Resumes Uploaded</span><strong>'.$totalUploads.'</strong></a>';
-        echo '<div class="card stat hz-card-link" id="qualRejStatCard" role="button" tabindex="0" onclick="openDashQualRejSection(\'qualified\')" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();this.click();}"><span class="muted small"><span style="color:#065f46;font-weight:600">Qualified (&ge; 50%)</span> / <span style="color:#b91c1c;font-weight:600">Auto-Rejected (&lt; 50%)</span></span><strong style="display:flex;align-items:baseline;gap:8px"><span style="color:#065f46" onclick="event.stopPropagation();openDashQualRejSection(\'qualified\')">'.$cntQualifiedAll.'</span><span class="muted" style="font-size:16px;font-weight:500">/</span><span style="color:#b91c1c" onclick="event.stopPropagation();openDashQualRejSection(\'rejected\')">'.$cntRejectedAll.'</span></strong></div>';
-        echo '<a class="card stat hz-card-link" href="'.e(route_url('reports')).'"><span class="muted small">Assessments Completed</span><strong>'.$cntCompletedAll.'</strong></a>';
+        echo '<a class="card stat hz-card-link" href="'.e(route_url('submitted-resumes')).'"><span class="muted small" title="Resumes you uploaded yourself (not removed from Job Match).">My uploads</span><strong>'.$dashCounts['mine'].'</strong></a>';
+        echo '<div class="card stat" title="All resumes on your assigned jobs, uploaded by anyone in your organisation (not removed from Job Match)."><span class="muted small">Team (organisation)</span><strong>'.$dashCounts['team'].'</strong><span class="muted small">on your assigned jobs</span></div>';
+        echo '<div class="card stat hz-card-link" id="qualRejStatCard" role="button" tabindex="0" onclick="openDashQualRejSection(\'qualified\')" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();this.click();}"><span class="muted small"><span style="color:#065f46;font-weight:600">'.e(match_threshold_label(true)).'</span> / <span style="color:#b91c1c;font-weight:600">'.e(match_threshold_label(false)).'</span> <span class="muted">(team)</span></span><strong style="display:flex;align-items:baseline;gap:8px"><span style="color:#065f46" onclick="event.stopPropagation();openDashQualRejSection(\'qualified\')">'.$cntQualifiedAll.'</span><span class="muted" style="font-size:16px;font-weight:500">/</span><span style="color:#b91c1c" onclick="event.stopPropagation();openDashQualRejSection(\'rejected\')">'.$cntRejectedAll.'</span></strong></div>';
+        echo '<a class="card stat hz-card-link" href="'.e(route_url('reports')).'"><span class="muted small" title="Team: resumes on your assigned jobs whose assessment is completed.">Assessments completed (team)</span><strong>'.$cntCompletedAll.'</strong></a>';
         echo '</div>';
         echo '<script>function openDashQualRejSection(mode){var w=document.getElementById("dashboardSubmissionsWrap"),b=document.getElementById("dashboardSubmissionsBtn");if(w){w.style.display="block";if(b)b.classList.add("active");var tgt=document.getElementById(mode==="rejected"?"rejectedCandidatesPanel":"qualifiedCandidatesPanel")||w;tgt.scrollIntoView({behavior:"smooth",block:"start"});}}</script>';
 
@@ -10370,7 +12431,7 @@ function render_recruiter_hr_dashboard(PDO $db, int $uid): void {
         if ($pendingSelectionCnt > 0) {
             echo '<div id="recruiterPendingSelAlert" class="panel" style="margin-top:16px;margin-bottom:0;border-left:4px solid #d97706;background:#fffbeb;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"><span class="small" style="color:#92400e"><strong>Selection Review Pending:</strong> '.$pendingSelectionCnt.' evaluated candidate report(s) are awaiting selection review before reaching the Account Manager onboarding queue.</span><a class="btn secondary btn-sm" href="'.e(route_url('reports')).'">Review Evaluation Reports</a></div>';
         }
-        echo '<div id="assignedJobsList" class="panel" style="margin-top:18px;margin-bottom:18px"><div class="kpi" style="margin-bottom:12px"><div><h3 style="margin:0">Assigned Jobs</h3><p class="muted small" style="margin:4px 0 0">Open any assigned job to run Job Match, upload resumes, and manage screening &amp; assessment status.</p></div><div class="table-actions"><span class="badge">'.count($assignedJobs).' job(s)</span><button type="button" id="dashboardSubmissionsBtn" class="secondary btn-sm" onclick="toggleDashboardSubmissions()">All Submissions ('.count($subRows).')</button></div></div>';
+        echo '<div id="assignedJobsList" class="panel" style="margin-top:18px;margin-bottom:18px"><div class="kpi" style="margin-bottom:12px"><div><h3 style="margin:0">Assigned Jobs</h3><p class="muted small" style="margin:4px 0 0">Open any assigned job to run Job Match, upload resumes, and manage screening &amp; assessment status.</p></div><div class="table-actions"><span class="badge">'.count($assignedJobs).' job(s)</span><button type="button" id="dashboardSubmissionsBtn" class="secondary btn-sm" onclick="toggleDashboardSubmissions()" title="All resumes on your assigned jobs plus your own uploads (team total).">All Submissions ('.$dashCounts['team'].')</button></div></div>';
         echo '<div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search job role, client or notes...','cols'=>['Client Name']]).'><tr><th>Job Role</th><th>Client Name</th><th>JD</th><th>Skills</th><th>Submissions</th><th>Notes</th><th>Actions</th></tr>';
         foreach ($assignedJobs as $aj) {
             $sid = (int)$aj['source_id'];
@@ -10422,7 +12483,9 @@ function render_recruiter_hr_dashboard(PDO $db, int $uid): void {
             foreach ($jobSubs as $jsRow) {
                 $cEmailKey = strtolower(trim((string)($jsRow['candidate_email'] ?? '')));
                 $cNameKey = strtolower(trim((string)($jsRow['candidate_name'] ?? '')));
-                $cKey = $cEmailKey !== '' ? ('e:' . $cEmailKey) : ($cNameKey !== '' ? ('n:' . $cNameKey) : ('id:' . (int)$jsRow['id']));
+                // REC-07: every submitted resume counts once (duplicates are refused at upload); removed resumes do not count.
+                if (!resume_counts_as_submitted($jsRow)) continue;
+                $cKey = 'id:' . (int)$jsRow['id'];
                 if (!isset($dedupSubs[$cKey])) {
                     $dedupSubs[$cKey] = $jsRow;
                 }
@@ -10448,7 +12511,7 @@ function render_recruiter_hr_dashboard(PDO $db, int $uid): void {
                     'preview_truncated' => mb_strlen($fullResumeText) > 300,
                 ];
             }
-            $mergedSubCount = count($mergedSubItems);
+            $mergedSubCount = (int)($dashCounts['per_job'][$sid] ?? 0); // REC-07: same rule as the KPIs (filters do not change it)
             $recSlaResumesPayload[$sid] = [
                 'job_ref_code' => $info['job_ref_code'],
                 'role' => $info['role'],
@@ -10504,18 +12567,18 @@ function render_recruiter_hr_dashboard(PDO $db, int $uid): void {
 
     $openOnce = !empty($_SESSION['dash_sub_open_once']);
     unset($_SESSION['dash_sub_open_once']);
-    $showDashSubs = $openOnce
+    $showDashSubs = $openOnce || qualification_lists_requested()
         || ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['_action'] ?? '') === 'update-candidate-status');
     $cntTotal = count($subRows);
     $scoreDetailsMap = [];
-    foreach ($subRows as $sr) {
+    foreach (qualification_lists_visible_rows($subRows) as $sr) { // PERF-06: only the rows on the current pages
         $det = build_candidate_score_details_data($sr);
         if ($det) {
             $scoreDetailsMap[(int)$sr['id']] = $det;
         }
     }
     echo '<div id="dashboardSubmissionsWrap" style="display:'.($showDashSubs ? 'block' : 'none').'">';
-    echo '<div id="submissionsListPanel" class="panel" style="margin-bottom:18px"><div class="kpi" style="margin-bottom:12px"><div><h3 style="margin:0">Candidate Submissions — Qualified &amp; Rejected</h3><p class="muted small" style="margin:4px 0 0">Candidates scoring below 50% on Job Match Analysis are automatically rejected. Review detailed skill matches, gaps, and screening statuses below.</p></div><span class="badge">'.$cntTotal.' submission(s)</span></div>';
+    echo '<div id="submissionsListPanel" class="panel" style="margin-bottom:18px"><div class="kpi" style="margin-bottom:12px"><div><h3 style="margin:0">Candidate Submissions — Qualified &amp; Rejected</h3><p class="muted small" style="margin:4px 0 0">Candidates scoring 50% or below on Job Match Analysis are automatically rejected. '.e(match_threshold_rule_text()).' Review detailed skill matches, gaps, and screening statuses below.</p></div><span class="badge">'.$cntTotal.' submission(s)</span></div>';
     echo '<form method="post" class="assessment-grid" style="margin-bottom:0;padding:12px;background:#f8fafc;border:1px solid #e2e8f0;border-radius:10px"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="filter-dashboard-submissions">';
     echo '<div><label>Assigned Job Role</label><select name="source_id" style="margin-bottom:0"><option value="0">All Assigned Job Roles</option>';
     foreach ($userRoles as $ur) {
@@ -10523,7 +12586,7 @@ function render_recruiter_hr_dashboard(PDO $db, int $uid): void {
     }
     echo '</select></div>';
     echo '<div><label>Upload Source</label><select name="upload_type" style="margin-bottom:0"><option value="all">All Uploads</option><option value="bulk"'.($filterType==='bulk'?' selected':'').'>Bulk Uploads Only</option><option value="single"'.($filterType==='single'?' selected':'').'>Single Uploads Only</option></select></div>';
-    echo '<div><label>Qualification</label><select name="qualification" style="margin-bottom:0"><option value="all">All (Qualified &amp; Rejected)</option><option value="qualified"'.($filterQual==='qualified'?' selected':'').'>Qualified (&ge; 50%)</option><option value="rejected"'.($filterQual==='rejected'?' selected':'').'>Rejected (&lt; 50%)</option></select></div>';
+    echo '<div><label>Qualification</label><select name="qualification" style="margin-bottom:0"><option value="all">All (Qualified &amp; Rejected)</option><option value="qualified"'.($filterQual==='qualified'?' selected':'').'>'.e(match_threshold_label(true)).'</option><option value="rejected"'.($filterQual==='rejected'?' selected':'').'>'.e(match_threshold_label(false)).'</option></select></div>';
     echo '<div><label>Screening Status</label><select name="screening_status" style="margin-bottom:0"><option value="all">All Screening Statuses</option>';
     foreach (screening_status_options() as $so) {
         echo '<option value="'.e($so).'"'.($filterScreen===$so?' selected':'').'>'.e($so).'</option>';
@@ -10635,8 +12698,10 @@ function fetch_am_assignment_workspace_data(PDO $db, int $uid, bool $onlySession
     if ($isAdminView) {
         $rawRows = $db->query("SELECT a.id, j.id AS source_material_id, a.assigned_to_user_id, a.notes, a.assigned_at, a.due_at, j.user_id AS owner_user_id, own.full_name AS owner_name, own.email AS owner_email, own.role AS owner_role, j.role_or_topic, j.client_name, j.job_ref_code, j.filename, j.jd_file_path, j.extracted_text, j.priority, j.time_limit, j.job_type, j.budget, j.vacancies, COALESCE(NULLIF(j.job_status,''), 'Open') AS job_status, u.full_name AS assignee_name, u.role AS assignee_role, (SELECT COUNT(*) FROM candidate_resumes r WHERE r.source_material_id=j.id) AS total_jd_resumes, (SELECT COUNT(*) FROM candidate_resumes r WHERE r.source_material_id=j.id AND r.uploaded_by_user_id=u.id) AS upload_count, (SELECT COUNT(*) FROM candidate_resumes r WHERE r.source_material_id=j.id AND r.uploaded_by_user_id=u.id AND r.is_bulk_upload=1) AS bulk_count, (SELECT COUNT(*) FROM assessment_invitations ai JOIN assessment_generations ag ON ag.id=ai.assessment_generation_id LEFT JOIN candidate_resumes r2 ON r2.id=ai.candidate_resume_id WHERE ag.source_material_id=j.id AND (ai.invited_by_user_id=u.id OR r2.uploaded_by_user_id=u.id) AND ai.status='submitted') AS submitted_count FROM jd_uploads j LEFT JOIN users own ON own.id=j.user_id LEFT JOIN jd_assignments a ON a.source_material_id=j.id LEFT JOIN users u ON u.id=a.assigned_to_user_id ORDER BY j.id DESC, a.id DESC")->fetchAll();
     } else {
-        $rawAssignStmt = $db->prepare("SELECT a.id, a.source_material_id, a.assigned_to_user_id, a.notes, a.assigned_at, a.due_at, j.user_id AS owner_user_id, own.full_name AS owner_name, own.email AS owner_email, own.role AS owner_role, j.role_or_topic, j.client_name, j.job_ref_code, j.filename, j.jd_file_path, j.extracted_text, j.priority, j.time_limit, j.job_type, j.budget, j.vacancies, COALESCE(NULLIF(j.job_status,''), 'Open') AS job_status, u.full_name AS assignee_name, u.role AS assignee_role, (SELECT COUNT(*) FROM candidate_resumes r WHERE r.source_material_id=j.id) AS total_jd_resumes, (SELECT COUNT(*) FROM candidate_resumes r WHERE r.source_material_id=j.id AND r.uploaded_by_user_id=u.id) AS upload_count, (SELECT COUNT(*) FROM candidate_resumes r WHERE r.source_material_id=j.id AND r.uploaded_by_user_id=u.id AND r.is_bulk_upload=1) AS bulk_count, (SELECT COUNT(*) FROM assessment_invitations ai JOIN assessment_generations ag ON ag.id=ai.assessment_generation_id LEFT JOIN candidate_resumes r2 ON r2.id=ai.candidate_resume_id WHERE ag.source_material_id=j.id AND (ai.invited_by_user_id=u.id OR r2.uploaded_by_user_id=u.id) AND ai.status='submitted') AS submitted_count FROM jd_assignments a JOIN jd_uploads j ON j.id=a.source_material_id LEFT JOIN users own ON own.id=j.user_id JOIN users u ON u.id=a.assigned_to_user_id WHERE j.user_id=? ORDER BY a.id DESC");
-        $rawAssignStmt->execute([$uid]);
+        $rawAssignStmt = $db->prepare("SELECT a.id, j.id AS source_material_id, a.assigned_to_user_id, a.notes, a.assigned_at, a.due_at, j.user_id AS owner_user_id, own.full_name AS owner_name, own.email AS owner_email, own.role AS owner_role, j.role_or_topic, j.client_name, j.job_ref_code, j.filename, j.jd_file_path, j.extracted_text, j.priority, j.time_limit, j.job_type, j.budget, j.vacancies, COALESCE(NULLIF(j.job_status,''), 'Open') AS job_status, u.full_name AS assignee_name, u.role AS assignee_role, (SELECT COUNT(*) FROM candidate_resumes r WHERE r.source_material_id=j.id) AS total_jd_resumes, (SELECT COUNT(*) FROM candidate_resumes r WHERE r.source_material_id=j.id AND r.uploaded_by_user_id=u.id) AS upload_count, (SELECT COUNT(*) FROM candidate_resumes r WHERE r.source_material_id=j.id AND r.uploaded_by_user_id=u.id AND r.is_bulk_upload=1) AS bulk_count, (SELECT COUNT(*) FROM assessment_invitations ai JOIN assessment_generations ag ON ag.id=ai.assessment_generation_id LEFT JOIN candidate_resumes r2 ON r2.id=ai.candidate_resume_id WHERE ag.source_material_id=j.id AND (ai.invited_by_user_id=u.id OR r2.uploaded_by_user_id=u.id) AND ai.status='submitted') AS submitted_count FROM jd_uploads j LEFT JOIN jd_assignments a ON a.source_material_id=j.id LEFT JOIN users own ON own.id=j.user_id LEFT JOIN users u ON u.id=a.assigned_to_user_id WHERE j.user_id=? OR (a.id IS NULL AND ? <> '' AND LOWER(COALESCE(j.organization_name,''))=LOWER(?)) ORDER BY j.id DESC, a.id DESC");
+        // AM-10: the AM's own job roles, plus unassigned ones of the organisation (shown "Not assigned" with Assign).
+        $fxOrgOpp = trim((string)(current_user()['organization_name'] ?? ''));
+        $rawAssignStmt->execute([$uid, $fxOrgOpp, $fxOrgOpp]);
         $rawRows = $rawAssignStmt->fetchAll();
     }
 
@@ -10745,6 +12810,7 @@ function render_assigned_jobs_table_panel(array $mergedJobs, string $returnTo = 
         echo '<button type="button" id="newOpportunityToggleBtn" class="btn-sm" onclick="toggleNewOpportunityPanel()">+ New Opportunity</button>';
     }
     echo '</div></div>';
+    ob_start(); // PERF-06
     echo '<div class="hz-table-wrap"><div class="tw"><table class="hz-table"'.hz_filter_attr($isAdminView ? ['search'=>'Search job role, client, account manager or recruiter...','cols'=>['Client Name',['col'=>'Account Manager','mode'=>'text'],['col'=>'Recruiters','mode'=>'multi'],'Status']] : ['search'=>'Search job role or client...','cols'=>['Client Name',['col'=>'SLA / Deadline','label'=>'SLA Status']]]).'><thead><tr>';
     if ($isAdminView) {
         echo '<th>Job Role</th><th>Client Name</th><th>Account Manager</th><th>Recruiters</th><th>Status</th><th>Action</th>';
@@ -10806,7 +12872,7 @@ function render_assigned_jobs_table_panel(array $mergedJobs, string $returnTo = 
                 }
                 echo '<td><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">'.implode('', $recChips).'<button type="button" class="icon-action-btn" onclick="openAssigneesDetailModal('.$srcId.')" title="View Assigned Recruiters &amp; HR" aria-label="View Assigned Recruiters &amp; HR">'.$jdIcons['view'].'</button></div></td>';
             } else {
-                echo '<td><span class="hz-badge hz-badge--hold">Unassigned</span></td>';
+                echo '<td>'.fixf_unassigned_cell($srcId, (string)$info['role']).'</td>';
             }
             echo '<td><div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><span class="'.$jBadgeCls.'"><span class="hz-badge__dot"></span>'.e($jStatus).'</span>'.($assigneeCount > 0 ? render_assignment_sla_badge($sla) : '').'</div></td>';
             echo '<td><div class="table-actions" style="flex-wrap:nowrap">';
@@ -10821,7 +12887,7 @@ function render_assigned_jobs_table_panel(array $mergedJobs, string $returnTo = 
             echo '<td><strong>'.e($info['role']).'</strong></td>';
             echo '<td>'.e($info['client_name']).'</td>';
             echo '<td>'.render_jd_attachment_cell($srcId, $srcId, $jdIcons).'</td>';
-            echo '<td><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><b>'.$assigneeCount.'</b><button type="button" class="icon-action-btn" onclick="openAssigneesDetailModal('.$srcId.')" title="View Assigned Recruiters &amp; HR" aria-label="View Assigned Recruiters &amp; HR">'.$jdIcons['view'].'</button></div></td>';
+            echo $assigneeCount > 0 ? '<td><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><b>'.$assigneeCount.'</b><button type="button" class="icon-action-btn" onclick="openAssigneesDetailModal('.$srcId.')" title="View Assigned Recruiters &amp; HR" aria-label="View Assigned Recruiters &amp; HR">'.$jdIcons['view'].'</button></div></td>' : '<td>'.fixf_unassigned_cell($srcId, (string)$info['role']).'</td>';
             echo '<td><div style="display:flex;align-items:center;gap:8px;flex-wrap:nowrap"><b>'.$uploadCnt.'</b>'.($uploadCnt > 0 ? '<button type="button" class="icon-action-btn am-resumes-view-btn" onclick="openJobResumesModal('.$srcId.')" title="View Resumes" aria-label="View Resumes">'.$jdIcons['view'].'</button>' : '<button type="button" class="icon-action-btn am-resumes-view-btn" disabled aria-disabled="true" title="No resumes yet" aria-label="No resumes yet" style="opacity:0.4;cursor:not-allowed">'.$jdIcons['view'].'</button>').'</div></td>';
             echo '<td>'.render_assignment_sla_badge($sla).'</td>';
             echo '<td class="t2">'.e((string)$mj['latest_assigned_at']).'</td>';
@@ -10829,12 +12895,15 @@ function render_assigned_jobs_table_panel(array $mergedJobs, string $returnTo = 
         }
     }
     if (!$mergedJobs) echo '<tr><td colspan="'.($isAdminView ? 6 : 8).'" class="muted">No job role assignments created yet. Click <strong>+ New Opportunity</strong> to upload a JD, choose a role template, and assign jobs.</td></tr>';
-    echo '</tbody></table></div></div></section>';
+    echo '</tbody></table></div></div>';
+    echo hz_paged_table((string)ob_get_clean(), 'opp');
+    echo '</section>';
 
     $resumesByJdPanel = []; // PERF-02: each job's resume list is loaded when its modal opens (job-resumes-list).
     render_jd_description_modal_and_js($jdInfoPayload);
     render_assignees_detail_modal_and_js($assigneesByJd, $returnTo);
     render_edit_job_role_modal_and_js($jobEditPayload, $returnTo, $teamMembers, $accountManagers, $isAdminView);
+    render_fixf_assign_modal($teamMembers);
     render_job_resumes_modal_and_js($resumesByJdPanel, $jdTitlesById);
 }
 
@@ -10847,9 +12916,13 @@ function render_account_manager_dashboard(PDO $db, int $uid): void {
     $teamMembersList = org_scoped_team_members($db);
     $teamCount = count($teamMembersList);
 
-    $assignCountStmt = $db->prepare("SELECT COUNT(*) FROM jd_assignments a JOIN jd_uploads j ON j.id=a.source_material_id WHERE j.user_id=?");
+    // AM-07: the KPI counts distinct job roles with at least one assignee; assignments are shown separately.
+    $assignCountStmt = $db->prepare("SELECT COUNT(DISTINCT a.source_material_id) AS roles, COUNT(*) AS assignments FROM jd_assignments a JOIN jd_uploads j ON j.id=a.source_material_id WHERE j.user_id=?");
     $assignCountStmt->execute([$uid]);
-    $assignedCount = (int)$assignCountStmt->fetchColumn();
+    $assignCountRow = $assignCountStmt->fetch() ?: [];
+    $assignedCount = (int)($assignCountRow['roles'] ?? 0);
+    $assignmentCount = (int)($assignCountRow['assignments'] ?? 0);
+    $awaitingDecisionCount = am_awaiting_decision_count($db, $uid);
 
     $selectedCandStmt = $db->prepare("SELECT DISTINCT r.id, r.is_onboarded, r.onboarding_decision FROM candidate_evaluation_reports r JOIN assessment_generations a ON a.id=r.assessment_generation_id JOIN jd_uploads j ON j.id=a.source_material_id LEFT JOIN jd_assignments ja ON ja.source_material_id=j.id WHERE (j.user_id=? OR ja.assigned_by_user_id=?) AND (COALESCE(r.is_selected,0)=1 OR COALESCE(r.onboarding_decision,'') IN ('onboarded','on_hold','rejected') OR COALESCE(r.is_onboarded,0)=1)");
     $selectedCandStmt->execute([$uid, $uid]);
@@ -10857,7 +12930,7 @@ function render_account_manager_dashboard(PDO $db, int $uid): void {
 
     $jdStatsStmt = $db->prepare("SELECT j.id, j.role_or_topic, j.client_name, j.job_ref_code, j.extracted_text, j.priority, j.time_limit, j.job_type, j.budget, j.vacancies, COALESCE(NULLIF(j.job_status,''), 'Open') AS job_status,
         (SELECT COUNT(*) FROM jd_assignments ja WHERE ja.source_material_id=j.id) AS assign_count,
-        (SELECT COUNT(*) FROM candidate_resumes cr WHERE cr.source_material_id=j.id) AS resume_count,
+        (SELECT COUNT(*) FROM candidate_resumes cr WHERE cr.source_material_id=j.id AND " . resume_submitted_sql('cr') . ") AS resume_count,
         (SELECT COUNT(DISTINCT cer.id) FROM candidate_evaluation_reports cer JOIN assessment_generations ag ON ag.id=cer.assessment_generation_id WHERE ag.source_material_id=j.id AND COALESCE(cer.is_selected,0)=0 AND LOWER(COALESCE(cer.onboarding_decision,'pending'))='pending') AS awaiting_selection_cnt,
         (SELECT COUNT(DISTINCT cer.id) FROM candidate_evaluation_reports cer JOIN assessment_generations ag ON ag.id=cer.assessment_generation_id WHERE ag.source_material_id=j.id AND (COALESCE(cer.is_onboarded,0)=1 OR LOWER(COALESCE(cer.onboarding_decision,''))='onboarded')) AS onboarded_cnt
         FROM jd_uploads j WHERE j.user_id=? ORDER BY j.id DESC");
@@ -10912,8 +12985,8 @@ function render_account_manager_dashboard(PDO $db, int $uid): void {
     echo '<div class="k4">';
     echo '<a class="kc3 c-m hz-card-link" href="'.e(route_url('onboarding-feedback')).'"><span class="ki">'.am_v3_svg('check', 24).'</span><div><div class="kn num">'.$onboardedCount.'</div><div class="kl">Onboarded</div><div class="kf">Hires completed</div></div><span class="kbg">'.am_v3_svg('check', 120).'</span></a>';
     echo '<a class="kc3 c-s hz-card-link" href="'.e(route_url('recruiters-list')).'"><span class="ki">'.am_v3_svg('matrix', 24).'</span><div><div class="kn num">'.$teamCount.'</div><div class="kl">Recruiters &amp; HR</div><div class="kf">On your team</div></div><span class="kbg">'.am_v3_svg('matrix', 120).'</span></a>';
-    echo '<div class="kc3 c-l hz-card-link" role="button" tabindex="0" onclick="document.getElementById(\'amPipelineSlaPanel\').scrollIntoView({behavior:\'smooth\',block:\'start\'})" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();this.click();}"><span class="ki">'.am_v3_svg('opportunity', 24).'</span><div><div class="kn num">'.$assignedCount.'</div><div class="kl">Assigned Job Roles</div><div class="kf">'.($overdueTotal > 0 ? '<span style="color:var(--hz-error-text);font-weight:700">'.$overdueTotal.' overdue</span>' : 'Across your opportunities').'</div></div><span class="kbg">'.am_v3_svg('opportunity', 120).'</span></div>';
-    echo '<a class="kc3 c-p hz-card-link" href="'.e(route_url('reports')).'"><span class="ki">'.am_v3_svg('reports', 24).'</span><div><div class="kn num">'.count($selectedCandidates).'</div><div class="kl">Selected Candidates</div><div class="kf">'.(count($awaitingSelectionRows) > 0 ? count($awaitingSelectionRows).' awaiting selection' : 'Awaiting your decision').'</div></div><span class="kbg">'.am_v3_svg('reports', 120).'</span></a>';
+    echo '<div class="kc3 c-l hz-card-link" role="button" tabindex="0" onclick="document.getElementById(\'amPipelineSlaPanel\').scrollIntoView({behavior:\'smooth\',block:\'start\'})" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();this.click();}"><span class="ki">'.am_v3_svg('opportunity', 24).'</span><div><div class="kn num">'.$assignedCount.'</div><div class="kl" title="Job roles you own that are assigned to at least one Recruiter or HR (each role counted once).">Assigned job roles</div><div class="kf">'.$assignmentCount.' assignment'.($assignmentCount === 1 ? '' : 's').($overdueTotal > 0 ? ' · <span style="color:var(--hz-error-text);font-weight:700">'.$overdueTotal.' overdue</span>' : '').'</div></div><span class="kbg">'.am_v3_svg('opportunity', 120).'</span></div>';
+    echo '<a class="kc3 c-p hz-card-link" href="'.e(route_url('reports')).'"><span class="ki">'.am_v3_svg('reports', 24).'</span><div><div class="kn num">'.$awaitingDecisionCount.'</div><div class="kl" title="'.e(pipeline_count_tip('awaiting_decision')).'">Awaiting your decision</div><div class="kf">Selected, no decision yet'.(count($awaitingSelectionRows) > 0 ? ' · '.count($awaitingSelectionRows).' awaiting selection' : '').'</div></div><span class="kbg">'.am_v3_svg('reports', 120).'</span></a>';
     echo '</div>';
 
     echo '<section id="amPipelineSlaPanel" class="sec3"><div class="sh"><span class="si" style="background:#ece6ff;color:#5141a8">'.am_v3_svg('opportunity', 20).'</span><div class="tdm sp"><h2>Assigned Jobs &amp; Status View</h2><span class="cap">Live status of assigned jobs, vacancies filled, SLA progress, and resume submissions.</span></div>'.($assignedCount > 0 ? '<a class="hz-btn hz-btn--primary" href="'.e(route_url('opportunities')).'">Opportunities</a>' : '').'</div>';
@@ -11650,7 +13723,7 @@ function render_upload_jd_section(array $postData = [], array $accountManagers =
     $postedGenKeys = array_map('strval', (array)($postData['screening_generated_keys'] ?? []));
     $checkedCnt = count($postedScreenKeys);
 
-    echo '<form id="ingestionForm" method="post" enctype="multipart/form-data" novalidate><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="process-ingestion"><div class="panel"><h2>Upload Job Description</h2><p class="muted small">Upload a single JD file or paste job description text, set job priority, time limit, job type, vacancies, optional budget, and configure mandatory screening checklist questions.</p>';
+    echo '<form id="ingestionForm" method="post" enctype="multipart/form-data" novalidate><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="process-ingestion"><input type="hidden" name="form_token" value="'.e(bin2hex(random_bytes(16))).'"><div class="panel"><h2>Upload Job Description</h2><p class="muted small">Upload a single JD file or paste job description text, set job priority, time limit, job type, vacancies, optional budget, and configure mandatory screening checklist questions.</p>';
     echo '<label for="jdRoleInput">Role / Position <span style="color:#b91c1c">*</span></label><input id="jdRoleInput" name="role_or_source" value="'.e((string)($postData['role_or_source'] ?? '')).'" placeholder="Example: Full Stack Developer"><div id="jdRoleError" class="field-error">Role / Position is required.</div>';
 
     echo '<style>.jd-client-combo{position:relative}.jd-client-list{position:absolute;top:calc(100% + 4px);left:0;right:0;z-index:60;max-height:230px;overflow-y:auto;margin:0;padding:4px;list-style:none;background:#fff;border:1px solid var(--hz-border,#dcd8e8);border-radius:10px;box-shadow:0 10px 24px rgba(37,34,56,.14)}.jd-client-list li{padding:8px 10px;border-radius:8px;cursor:pointer;font-size:14px;display:flex;align-items:center;justify-content:space-between;gap:8px}.jd-client-list li.is-active{background:#f3efff}.jd-client-list li.is-selected{font-weight:700;color:var(--hz-deep-purple,#4b3aa8)}.jd-client-list li.is-new{border-top:1px dashed #dcd8e8;margin-top:2px}.jd-client-list li.is-empty{cursor:default;color:#6f6b7d}.jd-client-new-tag{font-size:11px;font-weight:600;color:#065f46;background:#ecfdf5;border-radius:999px;padding:2px 8px;white-space:nowrap}</style>';
@@ -12033,8 +14106,9 @@ if ($action === 'dashboard') {
         }
         unset($_SESSION['dash_sub_keep_filters']);
     }
-    $dashTitle = ($user['role'] ?? '') === 'account_manager' ? 'My dashboard' : 'Hirenza';
+    $dashTitle = ($user['role'] ?? '') === 'account_manager' ? 'My dashboard' : (($user['role'] ?? '') === 'hr' ? recruitment_dashboard_label('hr') : 'Hirenza');
     layout_start($dashTitle, $action);
+    render_fixf_confirm_kit();
     if (($user['role'] ?? '') === 'account_manager') {
         render_account_manager_dashboard($db, (int)current_user()['id']);
     } elseif (in_array($user['role'] ?? '', ['recruiter', 'hr'], true)) {
@@ -12047,6 +14121,7 @@ if ($action === 'dashboard') {
     $isAdminOpp = (($user['role'] ?? '') === 'admin');
     $oppReturnRoute = ($action === 'source') ? 'source' : 'opportunities';
     layout_start('Opportunities', $action);
+    render_fixf_confirm_kit();
     $sourceId = (int)($_SESSION['source_id'] ?? 0);
     $isOpenNewOpp = !empty($_SESSION['opp_panel_open'])
         || (($_POST['_action'] ?? '') === 'process-ingestion' && !empty($flash) && ($flash['type'] ?? '') === 'error')
@@ -12237,19 +14312,20 @@ if ($action === 'dashboard') {
     echo '</div></div><div class="row" style="gap:12px"><button type="button" id="openUploadResumesBtn" class="hz-btn hz-btn--primary" onclick="toggleMatchUploadPanel(true)">Upload Resumes</button>';
     echo '</div></section>';
     flash();
+    render_bulk_upload_report(); // FILE-04
     render_jd_description_modal_and_js([$activeSrcIdMatch => build_jd_info_entry($activeMatchJdRow)]);
 
     $resumeList = $db->prepare('SELECT r.*, m.id AS latest_match_id, m.match_score, m.base_match_score, m.linkedin_penalty, m.score_breakdown, m.matched_skills, m.skill_gaps, m.seniority_assessment, i.id AS inv_id, i.assessment_generation_id AS inv_gen_id, i.status AS inv_status, i.evaluation_report_id AS eval_report_id, rep.is_selected AS eval_is_selected, rep.is_onboarded AS eval_is_onboarded, rep.onboarding_decision AS eval_onboarding_decision FROM candidate_resumes r LEFT JOIN job_match_results m ON m.id = (SELECT MAX(id) FROM job_match_results WHERE candidate_resume_id = r.id) LEFT JOIN assessment_invitations i ON i.id = (SELECT MAX(id) FROM assessment_invitations WHERE candidate_resume_id = r.id) LEFT JOIN candidate_evaluation_reports rep ON rep.id = i.evaluation_report_id WHERE r.source_material_id=? AND COALESCE(r.is_deleted_from_match,0)=0 ORDER BY r.id DESC');
     $resumeList->execute([$activeSrcIdMatch]);
     $resumeRows = $resumeList->fetchAll();
-    $matchQualCount = count(array_filter($resumeRows, static fn(array $r): bool => strtolower(trim((string)($r['screening_status'] ?? ''))) !== 'rejected' && ($r['match_score'] === null || (float)$r['match_score'] >= 50.0)));
+    $matchQualCount = count(array_filter($resumeRows, 'resume_is_qualified'));
     $matchRejCount = count($resumeRows) - $matchQualCount;
     $matchSubOnce = !empty($_SESSION['match_sub_open_once']);
     unset($_SESSION['match_sub_open_once']);
-    $showMatchSubs = $matchSubOnce
+    $showMatchSubs = $matchSubOnce || qualification_lists_requested()
         || ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['_action'] ?? '') === 'update-candidate-status');
 
-    $eligiblePastResumes = fetch_own_submitted_resumes($db, $uid, true, $activeSrcIdMatch);
+    $eligiblePastResumes = []; // PERF-03: loaded when the picker opens (POST past-resumes-picker), not on every Job Match load.
     $pastPickerPayload = [];
     foreach ($eligiblePastResumes as $pr) {
         $pastPickerPayload[(int)$pr['id']] = [
@@ -12270,6 +14346,11 @@ if ($action === 'dashboard') {
     $backMatchLabel = in_array($userRole, ['recruiter', 'hr'], true) ? 'Back to Dashboard' : 'Back to Dimensions &amp; Skills';
     $uploadGate = (array)($_SESSION['match_upload_gate'] ?? []);
     $hasGateForSource = !empty($uploadGate) && (int)($uploadGate['source_id'] ?? 0) === $activeSrcIdMatch;
+    // REC-10: the "Candidate is not qualified" banner shows once, right after the upload / screening action it is about.
+    $GLOBALS['hzf_gate_banner'] = $hasGateForSource && empty($uploadGate['banner_shown']);
+    if ($hasGateForSource) {
+        $_SESSION['match_upload_gate']['banner_shown'] = true;
+    }
     $latestRow = $resumeRows[0] ?? [];
     $latestScr = trim((string)($latestRow['screening_status'] ?? 'Pending'));
     $effectiveGate = $hasGateForSource ? $uploadGate : [
@@ -12287,7 +14368,7 @@ if ($action === 'dashboard') {
     echo '</div>';
 
     echo '<div id="matchBulkUploadPanel" class="panel" style="display:none;margin-bottom:18px">';
-    echo '<div class="kpi" style="margin-bottom:12px;gap:12px;flex-wrap:wrap"><h2 style="margin:0">Upload Candidate Resumes / LinkedIn PDFs</h2><div class="table-actions"><button type="button" id="checkPastResumesBtn" class="secondary btn-sm" onclick="openPastResumesModal()">Potential Candidate Profiles ('.count($eligiblePastResumes).')</button><button type="button" id="closeUploadResumesBtn" class="icon-action-btn" onclick="toggleMatchUploadPanel(false)" title="Close Upload Panel" aria-label="Close Upload Panel">'.$matchHeroIcons['close'].'</button></div></div>';
+    echo '<div class="kpi" style="margin-bottom:12px;gap:12px;flex-wrap:wrap"><h2 style="margin:0">Upload Candidate Resumes / LinkedIn PDFs</h2><div class="table-actions"><button type="button" id="checkPastResumesBtn" class="secondary btn-sm" onclick="openPastResumesModal()">Potential Candidate Profiles <span id="pastResumesCount"></span></button><button type="button" id="closeUploadResumesBtn" class="icon-action-btn" onclick="toggleMatchUploadPanel(false)" title="Close Upload Panel" aria-label="Close Upload Panel">'.$matchHeroIcons['close'].'</button></div></div>';
     echo '<form id="bulkCandidateForm" method="post" enctype="multipart/form-data" novalidate><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="save-resume"><input type="hidden" name="upload_tab" value="bulk"><div id="bulkUploadError" class="error small" style="display:none;margin-bottom:10px;padding:8px 10px;background:#fee4e2;border-radius:8px;color:#b91c1c"></div><div id="bulkDropBox" class="upload-drop"><input id="bulkResumeFiles" type="file" name="resume_file[]" multiple accept=".pdf,.docx,.txt,.md,.csv"><strong>Resume / LinkedIn PDF(s)</strong><div id="bulkDropSubtext" class="small">Select one or multiple PDF / DOCX / TXT files</div><div id="bulkSelectedFilesList" class="small" style="display:none;margin-top:10px;text-align:center"></div><div style="margin-top:8px"><button type="button" id="clearBulkFilesBtn" class="secondary btn-sm" style="display:none;position:relative;z-index:2" onclick="clearBulkSelectedFiles()">Clear File(s)</button></div></div><div id="attachedPastResumesWrap" style="display:none;margin-top:12px;padding:12px 14px;background:#f8fafc;border:1px solid #cbd5e1;border-radius:10px"><div class="kpi" style="margin-bottom:8px"><strong id="attachedPastResumesTitle" class="small">Attached Potential Candidate Profiles (0)</strong><button type="button" class="secondary btn-sm" onclick="clearAttachedPastResumes()">Clear Attached</button></div><div id="attachedPastResumesChips" style="display:flex;flex-wrap:wrap;gap:8px"></div><div id="attachedPastResumesInputs"></div></div><div style="margin-top:12px"><label for="bulkLinkedinUrl">LinkedIn Profile URL (Optional)</label><input id="bulkLinkedinUrl" type="text" inputmode="url" name="linkedin_url" placeholder="https://www.linkedin.com/in/candidate-name"><div id="bulkLinkedinUrlError" class="field-error"></div></div><div style="margin-top:10px"><button type="submit" id="screenResumesSubmitBtn">Screen Resumes</button></div></form>';
     echo '</div>';
     echo '<div id="bulkUploadLoaderModal" class="hz-loader-overlay" role="status" aria-live="assertive" aria-busy="true"><div class="hz-loader-card"><div class="hz-spinner" aria-hidden="true"></div><h3 style="margin:0 0 6px;font-size:17px;color:var(--hz-deep-purple)">Screening &amp; Uploading Resumes</h3><p class="muted small" style="margin:0">Please wait while all selected resumes are uploaded, parsed, and matched against the job description. Page actions are locked until processing completes.</p></div></div>';
@@ -12295,35 +14376,13 @@ if ($action === 'dashboard') {
     echo '<div id="pastSubmittedResumesModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pastResumesModalTitle" onclick="if(event.target===this)closePastResumesModal()">';
     echo '<div class="modal-dialog" style="width:min(960px,100%)"><div class="modal-header"><div><h3 id="pastResumesModalTitle" style="margin:0;font-weight:700;color:#0f172a">Potential Candidate Profiles</h3><div class="muted small" style="margin-top:2px">Eligible resumes submitted in the past (excludes Onboarded and Rejected candidates). Check and attach them to Resume Upload.</div></div><button type="button" class="modal-close" onclick="closePastResumesModal()" aria-label="Close">&times;</button></div>';
     echo '<div class="modal-body" style="background:#f8fafc"><div id="pastResumesModalError" class="error small" style="display:none;margin-bottom:10px;padding:8px 10px;background:#fee4e2;border-radius:8px;color:#b91c1c"></div><div style="margin-bottom:12px"><input id="pastResumesSearch" placeholder="Search by candidate name, email, job role, or file..." oninput="filterPastResumesModal()" style="margin:0"></div>';
-    if (!$eligiblePastResumes) {
-        echo '<p class="muted" style="margin:6px 0">No eligible past submitted resumes found (onboarded and auto-rejected resumes are excluded).</p>';
-    } else {
-        echo '<div style="overflow-x:auto"><table id="pastResumesPickerTable"><tr><th style="width:44px;text-align:center"><input type="checkbox" id="pastResumesSelectAllCb" onchange="toggleAllPastResumes(this.checked)" title="Select All" aria-label="Select all eligible resumes"></th><th>Candidate</th><th>Previous Job Role</th><th>Match Score</th><th>Status</th><th>Submitted At</th></tr>';
-        foreach ($eligiblePastResumes as $pr) {
-            $prId = (int)$pr['id'];
-            $cName = trim((string)($pr['candidate_name'] ?? '')) ?: (trim((string)($pr['filename'] ?? '')) ?: 'Candidate #' . $prId);
-            $cEmail = trim((string)($pr['candidate_email'] ?? ''));
-            $cRole = trim((string)($pr['role_or_topic'] ?? '')) ?: 'Job Role';
-            $mScoreTxt = $pr['match_score'] !== null ? round((float)$pr['match_score'], 1) . '%' : '—';
-            $singleStatus = resolve_past_resume_single_status($pr);
-            $searchStr = strtolower($cName . ' ' . $cEmail . ' ' . $cRole . ' ' . (string)($pr['filename'] ?? ''));
-            echo '<tr class="past-resume-pick-row" data-search="'.e($searchStr).'">';
-            echo '<td style="text-align:center"><input type="checkbox" class="past-resume-pick-cb" value="'.$prId.'" onchange="syncPastSelectedCount()" aria-label="Select '.e($cName).'"></td>';
-            echo '<td><strong>'.e($cName).'</strong>'.($cEmail !== '' ? '<br><span class="muted small">'.e($cEmail).'</span>' : '').(!empty($pr['filename']) ? '<br><span class="muted small">'.e((string)$pr['filename']).'</span>' : '').'</td>';
-            echo '<td><strong>'.e($cRole).'</strong></td>';
-            echo '<td><strong>'.e($mScoreTxt).'</strong></td>';
-            echo '<td>'.render_status_badge($singleStatus).'</td>';
-            echo '<td class="small">'.e((string)$pr['created_at']).'</td>';
-            echo '</tr>';
-        }
-        echo '</table></div>';
-    }
+    echo '<div id="pastResumesPickerHost"><p class="muted" style="margin:6px 0">Loading potential candidate profiles…</p></div>'; // PERF-03: filled by render_past_resumes_picker_html()
     echo '</div><div class="modal-footer"><span id="pastResumesSelectedInfo" class="muted small" style="margin-right:auto">0 selected</span><button type="button" class="secondary btn-sm" onclick="closePastResumesModal()">Cancel</button><button type="button" id="attachPastResumesConfirmBtn" class="btn-sm" onclick="attachSelectedPastResumes()">Attach to Resume Upload</button></div></div></div>';
 
-    echo '<script>const pastResumesDataMap='.safe_json_encode($pastPickerPayload, '{}').';let attachedPastIds=[];let bulkQueuedFiles=[];function toggleMatchUploadPanel(show){var sum=document.getElementById("matchSummarySectionWrap"),up=document.getElementById("matchBulkUploadPanel"),det=document.getElementById("matchSingleDetailWrap"),btn=document.getElementById("openUploadResumesBtn");var isShow=Boolean(show);if(up)up.style.display=isShow?"block":"none";if(sum)sum.style.display=isShow?"none":"block";if(det)det.style.display=isShow?"none":"block";if(btn)btn.disabled=isShow;}function showBulkUploadLoader(msgText){var ov=document.getElementById("bulkUploadLoaderModal");if(ov){var p=ov.querySelector("p");if(p&&msgText)p.textContent=msgText;ov.classList.add("open");}document.documentElement.setAttribute("data-uploading","1");setTimeout(function(){var sBtn=document.getElementById("screenResumesSubmitBtn"),pBtn=document.getElementById("checkPastResumesBtn"),cBtn=document.getElementById("clearBulkFilesBtn");if(sBtn)sBtn.disabled=true;if(pBtn)pBtn.disabled=true;if(cBtn)cBtn.disabled=true;},15);}function hideBulkUploadLoader(){var ov=document.getElementById("bulkUploadLoaderModal");if(ov)ov.classList.remove("open");document.documentElement.removeAttribute("data-uploading");["screenResumesSubmitBtn","checkPastResumesBtn","clearBulkFilesBtn"].forEach(function(id){var b=document.getElementById(id);if(b)b.disabled=false;});}window.addEventListener("pageshow",hideBulkUploadLoader);function openPastResumesModal(){var m=document.getElementById("pastSubmittedResumesModal"),err=document.getElementById("pastResumesModalError");if(!m)return;if(err)err.style.display="none";document.querySelectorAll(".past-resume-pick-cb").forEach(function(cb){cb.checked=attachedPastIds.indexOf(Number(cb.value))!==-1;});syncPastSelectedCount();m.classList.add("open");}function closePastResumesModal(){var m=document.getElementById("pastSubmittedResumesModal");if(m)m.classList.remove("open");}function filterPastResumesModal(){var q=(document.getElementById("pastResumesSearch").value||"").toLowerCase().trim();document.querySelectorAll(".past-resume-pick-row").forEach(function(tr){var blob=tr.getAttribute("data-search")||"";tr.style.display=(!q||blob.indexOf(q)>=0)?"":"none";});syncPastSelectedCount();}function toggleAllPastResumes(checked){document.querySelectorAll(".past-resume-pick-row").forEach(function(tr){if(tr.style.display==="none")return;var cb=tr.querySelector(".past-resume-pick-cb");if(cb&&!cb.disabled)cb.checked=Boolean(checked);});syncPastSelectedCount();}function syncPastSelectedCount(){var allVisible=[];document.querySelectorAll(".past-resume-pick-row").forEach(function(tr){if(tr.style.display==="none")return;var cb=tr.querySelector(".past-resume-pick-cb");if(cb&&!cb.disabled)allVisible.push(cb);});var cbs=document.querySelectorAll(".past-resume-pick-cb:checked"),visChecked=allVisible.filter(function(cb){return cb.checked;}).length;var el=document.getElementById("pastResumesSelectedInfo"),allCb=document.getElementById("pastResumesSelectAllCb"),err=document.getElementById("pastResumesModalError");if(el)el.textContent=cbs.length+" selected";if(err&&cbs.length>0)err.style.display="none";if(allCb){allCb.disabled=(allVisible.length===0);allCb.checked=(allVisible.length>0&&visChecked===allVisible.length);allCb.indeterminate=(visChecked>0&&visChecked<allVisible.length);}}function escPr(v){return String(v??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}function renderAttachedPastResumes(){var wrap=document.getElementById("attachedPastResumesWrap"),chips=document.getElementById("attachedPastResumesChips"),inputs=document.getElementById("attachedPastResumesInputs"),title=document.getElementById("attachedPastResumesTitle");if(!wrap||!chips||!inputs)return;if(!attachedPastIds.length){wrap.style.display="none";chips.innerHTML="";inputs.innerHTML="";if(title)title.textContent="Attached Potential Candidate Profiles (0)";return;}wrap.style.display="block";if(title)title.textContent="Attached Potential Candidate Profiles ("+attachedPastIds.length+")";var chipHtml="",inHtml="";attachedPastIds.forEach(function(id){var d=pastResumesDataMap[String(id)]||pastResumesDataMap[id];if(!d)return;chipHtml+=\'<span class="chip" style="display:inline-flex;align-items:center;gap:6px;padding:6px 10px;background:#fff;border:1px solid #cbd5e1"><strong>\'+escPr(d.candidate_name)+\'</strong><span class="muted small">(\'+escPr(d.filename||d.role_or_topic)+\')</span><button type="button" onclick="removeAttachedPastResume(\'+Number(id)+\')" aria-label="Remove" style="border:0;background:transparent;color:#b91c1c;padding:0 2px;font-weight:700;cursor:pointer;min-height:auto">&times;</button></span>\';inHtml+=\'<input type="hidden" name="attached_resume_ids[]" value="\'+Number(id)+\'">\';});chips.innerHTML=chipHtml;inputs.innerHTML=inHtml;var bErr=document.getElementById("bulkUploadError"),bBox=document.getElementById("bulkDropBox");if(bErr)bErr.style.display="none";if(bBox)bBox.classList.remove("is-invalid");}function attachSelectedPastResumes(){var err=document.getElementById("pastResumesModalError");attachedPastIds=Array.from(document.querySelectorAll(".past-resume-pick-cb:checked")).map(function(cb){return Number(cb.value);});if(!attachedPastIds.length){if(err){err.textContent="Please select at least one resume to attach and upload.";err.style.display="block";}var firstCb=document.querySelector(".past-resume-pick-cb");if(firstCb)firstCb.focus();return;}if(err)err.style.display="none";renderAttachedPastResumes();closePastResumesModal();var bf=document.getElementById("bulkCandidateForm");if(bf){showBulkUploadLoader("Please wait while all selected resumes are uploaded, parsed, and matched against the job description. Page actions are locked until processing completes.");if(typeof bf.requestSubmit==="function"){bf.requestSubmit();}else{bf.submit();}}}function removeAttachedPastResume(id){attachedPastIds=attachedPastIds.filter(function(x){return Number(x)!==Number(id);});renderAttachedPastResumes();}function clearAttachedPastResumes(){attachedPastIds=[];renderAttachedPastResumes();}document.addEventListener("keydown",function(e){if(e.key==="Escape")closePastResumesModal();});function toggleMatchSubmissions(){var w=document.getElementById("matchSubmissionsWrap"),b=document.getElementById("matchSubmissionsBtn");if(!w)return;var isOpen=w.style.display!=="none";w.style.display=isOpen?"none":"block";if(b)b.classList.toggle("active",!isOpen);if(!isOpen){w.scrollIntoView({behavior:"smooth",block:"start"});}}(function(){const allowedExt=/\.(pdf|docx|txt|md|csv)$/i;function isValidUrl(v){const s=v.trim();if(!s)return true;const norm=/^https?:\/\//i.test(s)?s:"https://"+s.replace(/^\/+/,"");try{const u=new URL(norm);return Boolean(u.hostname&&u.hostname.indexOf(".")!==-1);}catch(_e){return false;}}function setErr(el,errEl,msg){if(el)el.classList.add("is-invalid");if(errEl){if(msg)errEl.textContent=msg;errEl.style.display="block";}}function clearErr(el,errEl){if(el)el.classList.remove("is-invalid");if(errEl)errEl.style.display="none";}const bf=document.getElementById("bulkCandidateForm"),bFiles=document.getElementById("bulkResumeFiles"),bBox=document.getElementById("bulkDropBox"),bSub=document.getElementById("bulkDropSubtext"),bSelList=document.getElementById("bulkSelectedFilesList"),bClearBtn=document.getElementById("clearBulkFilesBtn"),bErr=document.getElementById("bulkUploadError"),bUrl=document.getElementById("bulkLinkedinUrl"),bUrlErr=document.getElementById("bulkLinkedinUrlError");function syncQueueToInput(){if(!bFiles||typeof DataTransfer==="undefined")return;const dt=new DataTransfer();bulkQueuedFiles.forEach(function(f){dt.items.add(f);});bFiles.files=dt.files;}function renderBulkSelectedFiles(){if(!bFiles)return;const files=bulkQueuedFiles.length?bulkQueuedFiles:(bFiles.files?Array.from(bFiles.files):[]);if(!files.length){if(bSelList){bSelList.style.display="none";bSelList.innerHTML="";}if(bClearBtn)bClearBtn.style.display="none";if(bSub)bSub.textContent="Select one or multiple PDF / DOCX / TXT files";if(bBox)bBox.classList.remove("has-files");return;}if(bSub)bSub.textContent=files.length+" file"+(files.length===1?"":"s")+" selected for upload";if(bSelList){bSelList.style.display="flex";bSelList.style.flexWrap="wrap";bSelList.style.justifyContent="center";bSelList.style.gap="6px";bSelList.style.position="relative";bSelList.style.zIndex="2";bSelList.innerHTML=files.map(function(f,idx){return \'<span class="badge" style="display:inline-flex;align-items:center;gap:6px;background:#fff!important;color:#473582!important;border:1px solid #d9cff9;font-weight:600;position:relative;z-index:2">\'+escPr(f.name)+\'<button type="button" class="bulk-file-remove-btn" onclick="event.preventDefault();event.stopPropagation();removeBulkSelectedFile(\'+idx+\')" title="Remove \'+escPr(f.name)+\'" aria-label="Remove \'+escPr(f.name)+\'" style="border:0;background:transparent;color:#b91c1c;padding:0 2px;font-weight:700;cursor:pointer;line-height:1;min-height:auto;position:relative;z-index:3">&times;</button></span>\';}).join("");}if(bClearBtn)bClearBtn.style.display="inline-flex";if(bBox)bBox.classList.add("has-files");}window.removeBulkSelectedFile=function(idx){if(bulkQueuedFiles.length){bulkQueuedFiles.splice(Number(idx),1);syncQueueToInput();}else if(bFiles&&bFiles.files&&typeof DataTransfer!=="undefined"){const dt=new DataTransfer();Array.from(bFiles.files).forEach(function(f,i){if(i!==Number(idx))dt.items.add(f);});bFiles.files=dt.files;bulkQueuedFiles=Array.from(bFiles.files);}else if(bFiles){bFiles.value="";}renderBulkSelectedFiles();};window.clearBulkSelectedFiles=function(){bulkQueuedFiles=[];if(bFiles)bFiles.value="";renderBulkSelectedFiles();};if(bFiles){bFiles.addEventListener("change",()=>{bErr.style.display="none";if(bBox)bBox.classList.remove("is-invalid");const picked=bFiles.files?Array.from(bFiles.files):[];if(picked.length){showBulkUploadLoader("Adding selected resume file(s) to upload queue...");const seen=new Set(bulkQueuedFiles.map(function(x){return x.name+"::"+x.size+"::"+x.lastModified;}));picked.forEach(function(pf){const k=pf.name+"::"+pf.size+"::"+pf.lastModified;if(!seen.has(k)){seen.add(k);bulkQueuedFiles.push(pf);}});syncQueueToInput();setTimeout(hideBulkUploadLoader,220);}renderBulkSelectedFiles();});}if(bUrl){bUrl.addEventListener("input",()=>{bErr.style.display="none";if(isValidUrl(bUrl.value))clearErr(bUrl,bUrlErr);});}if(bf){bf.addEventListener("submit",function(e){syncQueueToInput();const list=bFiles&&bFiles.files?bFiles.files:[];const hasU=bUrl&&bUrl.value.trim()!=="";const hasPast=document.querySelectorAll("#bulkCandidateForm input[name=\"attached_resume_ids[]\"]").length>0;if(!list.length&&!hasU&&!hasPast){e.preventDefault();bErr.textContent="Please select at least one Resume / LinkedIn PDF file to upload, attach potential candidate profile(s), or enter a LinkedIn Profile URL.";bErr.style.display="block";if(bBox)bBox.classList.add("is-invalid");if(bFiles)bFiles.focus();return false;}for(let i=0;i<list.length;i++){if(!allowedExt.test(list[i].name)){e.preventDefault();bErr.textContent="Unsupported file \""+list[i].name+"\". Allowed: PDF, DOCX, TXT, MD, CSV.";bErr.style.display="block";if(bBox)bBox.classList.add("is-invalid");return false;}}if(hasU&&!isValidUrl(bUrl.value)){e.preventDefault();setErr(bUrl,bUrlErr,"Enter a valid LinkedIn Profile URL (e.g. https://www.linkedin.com/in/candidate-name).");bUrl.focus();return false;}bErr.style.display="none";if(bBox)bBox.classList.remove("is-invalid");clearErr(bUrl,bUrlErr);showBulkUploadLoader("Please wait while all selected resumes are uploaded, parsed, and matched against the job description. Page actions are locked until processing completes.");return true;});}})();</script>';
+    echo '<script>const pastResumesDataMap='.safe_json_encode($pastPickerPayload, '{}').';let attachedPastIds=[];let bulkQueuedFiles=[];function toggleMatchUploadPanel(show){var sum=document.getElementById("matchSummarySectionWrap"),up=document.getElementById("matchBulkUploadPanel"),det=document.getElementById("matchSingleDetailWrap"),btn=document.getElementById("openUploadResumesBtn");var isShow=Boolean(show);if(up)up.style.display=isShow?"block":"none";if(sum)sum.style.display=isShow?"none":"block";if(det)det.style.display=isShow?"none":"block";if(btn)btn.disabled=isShow;}function showBulkUploadLoader(msgText){var ov=document.getElementById("bulkUploadLoaderModal");if(ov){var p=ov.querySelector("p");if(p&&msgText)p.textContent=msgText;ov.classList.add("open");}document.documentElement.setAttribute("data-uploading","1");setTimeout(function(){var sBtn=document.getElementById("screenResumesSubmitBtn"),pBtn=document.getElementById("checkPastResumesBtn"),cBtn=document.getElementById("clearBulkFilesBtn");if(sBtn)sBtn.disabled=true;if(pBtn)pBtn.disabled=true;if(cBtn)cBtn.disabled=true;},15);}function hideBulkUploadLoader(){var ov=document.getElementById("bulkUploadLoaderModal");if(ov)ov.classList.remove("open");document.documentElement.removeAttribute("data-uploading");["screenResumesSubmitBtn","checkPastResumesBtn","clearBulkFilesBtn"].forEach(function(id){var b=document.getElementById(id);if(b)b.disabled=false;});}window.addEventListener("pageshow",hideBulkUploadLoader);var pastResumesLoaded=false;function loadPastResumesPicker(){var host=document.getElementById("pastResumesPickerHost"),m=document.getElementById("pastSubmittedResumesModal");if(m)m.classList.add("open");var fd=new FormData();fd.append("_csrf",'.safe_json_encode(csrf_token(), '""').');fd.append("_action","past-resumes-picker");fetch('.safe_json_encode(route_url('match'), '""').',{method:"POST",body:fd,credentials:"same-origin",headers:{"Accept":"application/json"}}).then(function(r){return r.json();}).then(function(j){if(!j||!j.ok)throw new Error("x");if(host)host.innerHTML=j.html||"";Object.assign(pastResumesDataMap,j.map||{});pastResumesLoaded=true;var c=document.getElementById("pastResumesCount");if(c)c.textContent="("+Number(j.count||0)+")";openPastResumesModal();}).catch(function(){if(host)host.innerHTML=\'<p class="error small" style="margin:6px 0">Could not load the past resumes. Close this dialog and try again.</p>\';});}function openPastResumesModal(){if(!pastResumesLoaded){loadPastResumesPicker();return;}var m=document.getElementById("pastSubmittedResumesModal"),err=document.getElementById("pastResumesModalError");if(!m)return;if(err)err.style.display="none";document.querySelectorAll(".past-resume-pick-cb").forEach(function(cb){cb.checked=attachedPastIds.indexOf(Number(cb.value))!==-1;});syncPastSelectedCount();m.classList.add("open");}function closePastResumesModal(){var m=document.getElementById("pastSubmittedResumesModal");if(m)m.classList.remove("open");}function filterPastResumesModal(){var q=(document.getElementById("pastResumesSearch").value||"").toLowerCase().trim();document.querySelectorAll(".past-resume-pick-row").forEach(function(tr){var blob=tr.getAttribute("data-search")||"";tr.style.display=(!q||blob.indexOf(q)>=0)?"":"none";});syncPastSelectedCount();}function toggleAllPastResumes(checked){document.querySelectorAll(".past-resume-pick-row").forEach(function(tr){if(tr.style.display==="none")return;var cb=tr.querySelector(".past-resume-pick-cb");if(cb&&!cb.disabled)cb.checked=Boolean(checked);});syncPastSelectedCount();}function syncPastSelectedCount(){var allVisible=[];document.querySelectorAll(".past-resume-pick-row").forEach(function(tr){if(tr.style.display==="none")return;var cb=tr.querySelector(".past-resume-pick-cb");if(cb&&!cb.disabled)allVisible.push(cb);});var cbs=document.querySelectorAll(".past-resume-pick-cb:checked"),visChecked=allVisible.filter(function(cb){return cb.checked;}).length;var el=document.getElementById("pastResumesSelectedInfo"),allCb=document.getElementById("pastResumesSelectAllCb"),err=document.getElementById("pastResumesModalError");if(el)el.textContent=cbs.length+" selected";if(err&&cbs.length>0)err.style.display="none";if(allCb){allCb.disabled=(allVisible.length===0);allCb.checked=(allVisible.length>0&&visChecked===allVisible.length);allCb.indeterminate=(visChecked>0&&visChecked<allVisible.length);}}function escPr(v){return String(v??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}function renderAttachedPastResumes(){var wrap=document.getElementById("attachedPastResumesWrap"),chips=document.getElementById("attachedPastResumesChips"),inputs=document.getElementById("attachedPastResumesInputs"),title=document.getElementById("attachedPastResumesTitle");if(!wrap||!chips||!inputs)return;if(!attachedPastIds.length){wrap.style.display="none";chips.innerHTML="";inputs.innerHTML="";if(title)title.textContent="Attached Potential Candidate Profiles (0)";return;}wrap.style.display="block";if(title)title.textContent="Attached Potential Candidate Profiles ("+attachedPastIds.length+")";var chipHtml="",inHtml="";attachedPastIds.forEach(function(id){var d=pastResumesDataMap[String(id)]||pastResumesDataMap[id];if(!d)return;chipHtml+=\'<span class="chip" style="display:inline-flex;align-items:center;gap:6px;padding:6px 10px;background:#fff;border:1px solid #cbd5e1"><strong>\'+escPr(d.candidate_name)+\'</strong><span class="muted small">(\'+escPr(d.filename||d.role_or_topic)+\')</span><button type="button" onclick="removeAttachedPastResume(\'+Number(id)+\')" aria-label="Remove" style="border:0;background:transparent;color:#b91c1c;padding:0 2px;font-weight:700;cursor:pointer;min-height:auto">&times;</button></span>\';inHtml+=\'<input type="hidden" name="attached_resume_ids[]" value="\'+Number(id)+\'">\';});chips.innerHTML=chipHtml;inputs.innerHTML=inHtml;var bErr=document.getElementById("bulkUploadError"),bBox=document.getElementById("bulkDropBox");if(bErr)bErr.style.display="none";if(bBox)bBox.classList.remove("is-invalid");}function attachSelectedPastResumes(){var err=document.getElementById("pastResumesModalError");attachedPastIds=Array.from(document.querySelectorAll(".past-resume-pick-cb:checked")).map(function(cb){return Number(cb.value);});if(!attachedPastIds.length){if(err){err.textContent="Please select at least one resume to attach and upload.";err.style.display="block";}var firstCb=document.querySelector(".past-resume-pick-cb");if(firstCb)firstCb.focus();return;}if(err)err.style.display="none";renderAttachedPastResumes();closePastResumesModal();var bf=document.getElementById("bulkCandidateForm");if(bf){showBulkUploadLoader("Please wait while all selected resumes are uploaded, parsed, and matched against the job description. Page actions are locked until processing completes.");if(typeof bf.requestSubmit==="function"){bf.requestSubmit();}else{bf.submit();}}}function removeAttachedPastResume(id){attachedPastIds=attachedPastIds.filter(function(x){return Number(x)!==Number(id);});renderAttachedPastResumes();}function clearAttachedPastResumes(){attachedPastIds=[];renderAttachedPastResumes();}document.addEventListener("keydown",function(e){if(e.key==="Escape")closePastResumesModal();});function toggleMatchSubmissions(){var w=document.getElementById("matchSubmissionsWrap"),b=document.getElementById("matchSubmissionsBtn");if(!w)return;var isOpen=w.style.display!=="none";w.style.display=isOpen?"none":"block";if(b)b.classList.toggle("active",!isOpen);if(!isOpen){w.scrollIntoView({behavior:"smooth",block:"start"});}}(function(){const allowedExt=/\.(pdf|docx|txt|md|csv)$/i;function isValidUrl(v){const s=v.trim();if(!s)return true;const norm=/^https?:\/\//i.test(s)?s:"https://"+s.replace(/^\/+/,"");try{const u=new URL(norm);return Boolean(u.hostname&&u.hostname.indexOf(".")!==-1);}catch(_e){return false;}}function setErr(el,errEl,msg){if(el)el.classList.add("is-invalid");if(errEl){if(msg)errEl.textContent=msg;errEl.style.display="block";}}function clearErr(el,errEl){if(el)el.classList.remove("is-invalid");if(errEl)errEl.style.display="none";}const bf=document.getElementById("bulkCandidateForm"),bFiles=document.getElementById("bulkResumeFiles"),bBox=document.getElementById("bulkDropBox"),bSub=document.getElementById("bulkDropSubtext"),bSelList=document.getElementById("bulkSelectedFilesList"),bClearBtn=document.getElementById("clearBulkFilesBtn"),bErr=document.getElementById("bulkUploadError"),bUrl=document.getElementById("bulkLinkedinUrl"),bUrlErr=document.getElementById("bulkLinkedinUrlError");function syncQueueToInput(){if(!bFiles||typeof DataTransfer==="undefined")return;const dt=new DataTransfer();bulkQueuedFiles.forEach(function(f){dt.items.add(f);});bFiles.files=dt.files;}function renderBulkSelectedFiles(){if(!bFiles)return;const files=bulkQueuedFiles.length?bulkQueuedFiles:(bFiles.files?Array.from(bFiles.files):[]);if(!files.length){if(bSelList){bSelList.style.display="none";bSelList.innerHTML="";}if(bClearBtn)bClearBtn.style.display="none";if(bSub)bSub.textContent="Select one or multiple PDF / DOCX / TXT files";if(bBox)bBox.classList.remove("has-files");return;}if(bSub)bSub.textContent=files.length+" file"+(files.length===1?"":"s")+" selected for upload";if(bSelList){bSelList.style.display="flex";bSelList.style.flexWrap="wrap";bSelList.style.justifyContent="center";bSelList.style.gap="6px";bSelList.style.position="relative";bSelList.style.zIndex="2";bSelList.innerHTML=files.map(function(f,idx){return \'<span class="badge" style="display:inline-flex;align-items:center;gap:6px;background:#fff!important;color:#473582!important;border:1px solid #d9cff9;font-weight:600;position:relative;z-index:2">\'+escPr(f.name)+\'<button type="button" class="bulk-file-remove-btn" onclick="event.preventDefault();event.stopPropagation();removeBulkSelectedFile(\'+idx+\')" title="Remove \'+escPr(f.name)+\'" aria-label="Remove \'+escPr(f.name)+\'" style="border:0;background:transparent;color:#b91c1c;padding:0 2px;font-weight:700;cursor:pointer;line-height:1;min-height:auto;position:relative;z-index:3">&times;</button></span>\';}).join("");}if(bClearBtn)bClearBtn.style.display="inline-flex";if(bBox)bBox.classList.add("has-files");}window.removeBulkSelectedFile=function(idx){if(bulkQueuedFiles.length){bulkQueuedFiles.splice(Number(idx),1);syncQueueToInput();}else if(bFiles&&bFiles.files&&typeof DataTransfer!=="undefined"){const dt=new DataTransfer();Array.from(bFiles.files).forEach(function(f,i){if(i!==Number(idx))dt.items.add(f);});bFiles.files=dt.files;bulkQueuedFiles=Array.from(bFiles.files);}else if(bFiles){bFiles.value="";}renderBulkSelectedFiles();};window.clearBulkSelectedFiles=function(){bulkQueuedFiles=[];if(bFiles)bFiles.value="";renderBulkSelectedFiles();};if(bFiles){bFiles.addEventListener("change",()=>{bErr.style.display="none";if(bBox)bBox.classList.remove("is-invalid");const picked=bFiles.files?Array.from(bFiles.files):[];if(picked.length){showBulkUploadLoader("Adding selected resume file(s) to upload queue...");const seen=new Set(bulkQueuedFiles.map(function(x){return x.name+"::"+x.size+"::"+x.lastModified;}));picked.forEach(function(pf){const k=pf.name+"::"+pf.size+"::"+pf.lastModified;if(!seen.has(k)){seen.add(k);bulkQueuedFiles.push(pf);}});syncQueueToInput();setTimeout(hideBulkUploadLoader,220);}renderBulkSelectedFiles();});}if(bUrl){bUrl.addEventListener("input",()=>{bErr.style.display="none";if(isValidUrl(bUrl.value))clearErr(bUrl,bUrlErr);});}if(bf){bf.addEventListener("submit",function(e){syncQueueToInput();const list=bFiles&&bFiles.files?bFiles.files:[];const hasU=bUrl&&bUrl.value.trim()!=="";const hasPast=document.querySelectorAll("#bulkCandidateForm input[name=\"attached_resume_ids[]\"]").length>0;if(!list.length&&!hasU&&!hasPast){e.preventDefault();bErr.textContent="Please select at least one Resume / LinkedIn PDF file to upload, attach potential candidate profile(s), or enter a LinkedIn Profile URL.";bErr.style.display="block";if(bBox)bBox.classList.add("is-invalid");if(bFiles)bFiles.focus();return false;}for(let i=0;i<list.length;i++){if(!allowedExt.test(list[i].name)){e.preventDefault();bErr.textContent="Unsupported file \""+list[i].name+"\". Allowed: PDF, DOCX, TXT, MD, CSV.";bErr.style.display="block";if(bBox)bBox.classList.add("is-invalid");return false;}}if(hasU&&!isValidUrl(bUrl.value)){e.preventDefault();setErr(bUrl,bUrlErr,"Enter a valid LinkedIn Profile URL (e.g. https://www.linkedin.com/in/candidate-name).");bUrl.focus();return false;}bErr.style.display="none";if(bBox)bBox.classList.remove("is-invalid");clearErr(bUrl,bUrlErr);showBulkUploadLoader("Please wait while all selected resumes are uploaded, parsed, and matched against the job description. Page actions are locked until processing completes.");return true;});}})();</script>';
 
     echo '<div id="matchSubmissionsWrap" style="display:'.($showMatchSubs ? 'block' : 'none').'">';
-    echo '<div id="candidateMatchesOverview" class="panel" style="margin-bottom:18px"><div class="kpi" style="margin-bottom:0"><div><h3 style="margin:0">Candidate Submissions — Qualified &amp; Rejected</h3><p class="muted small" style="margin:4px 0 0">Job match analysis runs automatically on resume save. Candidates scoring below 50% are auto-rejected.</p></div><div class="table-actions"><span class="badge" style="background:#ecfdf5!important;color:#065f46!important">'.$matchQualCount.' Qualified (&ge; 50%)</span><span class="badge" style="background:#fee4e2!important;color:#b91c1c!important">'.$matchRejCount.' Rejected (&lt; 50%)</span></div></div>';
+    echo '<div id="candidateMatchesOverview" class="panel" style="margin-bottom:18px"><div class="kpi" style="margin-bottom:0"><div><h3 style="margin:0">Candidate Submissions — Qualified &amp; Rejected</h3><p class="muted small" style="margin:4px 0 0">Job match analysis runs automatically on resume save. Candidates scoring 50% or below are auto-rejected. '.e(match_threshold_rule_text()).'</p></div><div class="table-actions"><span class="badge" style="background:#ecfdf5!important;color:#065f46!important">'.$matchQualCount.' '.e(match_threshold_label(true)).'</span><span class="badge" style="background:#fee4e2!important;color:#b91c1c!important">'.$matchRejCount.' '.e(match_threshold_label(false)).'</span></div></div>';
     if (!$resumeRows) {
         echo '<p class="muted small" style="margin:10px 0 0">No resumes uploaded yet.</p>';
     }
@@ -12492,7 +14551,7 @@ if ($action === 'dashboard') {
         $mScoreHtml = '<span class="muted">&mdash;</span>';
         if ($sr['match_score'] !== null) {
             $msVal = round((float)$sr['match_score'], 1);
-            $msColor = $msVal >= 50.0 ? '#065f46' : '#b91c1c';
+            $msColor = match_score_passes($msVal) ? '#065f46' : '#b91c1c';
             $mScoreHtml = '<strong style="color:'.$msColor.'">'.$msVal.'%</strong>';
         }
         $scrSt = trim((string)($sr['screening_status'] ?? 'Pending')) ?: 'Pending';
@@ -12669,6 +14728,19 @@ if ($action === 'dashboard') {
         $sourceCandidates = $candStmt->fetchAll();
     }
 
+    // REC-14: which job (and assessment) this page is working on.
+    $ctxJob = false;
+    if ($activeSrcAssess > 0) {
+        $ctxStmt = db()->prepare('SELECT role_or_topic, client_name, job_ref_code FROM jd_uploads WHERE id=? LIMIT 1');
+        $ctxStmt->execute([$activeSrcAssess]);
+        $ctxJob = $ctxStmt->fetch();
+    }
+    if ($ctxJob) {
+        $ctxRef = trim((string)($ctxJob['job_ref_code'] ?? ''));
+        echo '<div class="panel" id="assessJobContext" style="margin-top:0;margin-bottom:16px;border-left:4px solid #7659d9"><div class="muted small">Assessment for job</div><h3 style="margin:2px 0 6px">'.e(trim((string)$ctxJob['role_or_topic']) ?: 'Job').'</h3><div class="small" style="line-height:1.6"><strong>Client:</strong> '.e(trim((string)($ctxJob['client_name'] ?? '')) ?: jd_default_client_name()).' &middot; <strong>Ref:</strong> '.e($ctxRef !== '' ? $ctxRef : '—').' &middot; <strong>Assessment:</strong> '.($assessmentSavedReady ? (int)count($savedQuestionsList).' questions, '.(int)$curDuration.' minutes'.($linksAlreadySent ? ' (links sent)' : ' (ready to send)') : 'not created yet').'</div></div>';
+    } else {
+        echo '<div class="panel" id="assessJobContext" style="margin-top:0;margin-bottom:16px;border-left:4px solid #d97706"><strong>No job selected.</strong> <span class="muted">Open a job from Job Match and click Proceed to Assessment to create links for it.</span></div>';
+    }
     echo '<div id="assessmentSavedToast" class="flash success" style="display:none;margin-bottom:14px">Assessment saved. Click <strong>Send assessment links</strong> beside Edit Assessment to create links and email invitations to selected candidates.</div>';
     echo '<div class="panel" style="margin-top:0"><div class="kpi" style="margin-bottom:10px"><div><h3 style="margin:0">Create links for uploaded candidates</h3><p class="muted small" style="margin:4px 0 0">Showing only shortlisted candidates from uploaded resumes</p></div><div class="table-actions"><button type="button" class="secondary btn-sm" id="clearSelectedCandsBtn">Clear All</button></div></div>';
     if (!$sourceCandidates) {
@@ -12697,7 +14769,7 @@ if ($action === 'dashboard') {
             echo '<td>'.($alreadyInvited ? '<span class="badge">'.e((string)($sc['invitation_status'] ?: 'Invited')).'</span>' : '<span class="muted small">Not sent</span>').'</td></tr>';
         }
         echo '</table></div>';
-        echo '<div style="margin-top:14px"><label class="screening-check-item" style="margin:0;padding:8px 12px;width:fit-content;max-width:100%"><input type="checkbox" id="createCandidateLoginCb" name="create_candidate_login" value="1"><span><strong>Create Candidate Login</strong> <span class="muted small">(Generate temporary password &amp; email presentable credentials)</span></span></label></div>';
+        echo '<div style="margin-top:14px"><label class="screening-check-item" style="margin:0;padding:8px 12px;width:fit-content;max-width:100%"><input type="checkbox" id="createCandidateLoginCb" name="create_candidate_login" value="1"><span><strong>Create Candidate Login</strong> <span class="muted small">(Generates a temporary password and emails it with the link; if the email cannot be sent, the password is shown to you once)</span></span></label></div>';
         echo '<div style="margin-top:12px;display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap"><span class="muted small" id="selectedCandCountLabel" style="font-weight:600;text-align:left"></span><div class="table-actions"><button type="button" id="openAssessmentStepperBtn" class="hz-btn hz-btn--primary" onclick="openAssessmentStepperModal()"'.(($assessmentSavedReady && $linksAlreadySent) ? ' disabled aria-disabled="true" title="Assessment links already sent; editing is disabled" style="opacity:0.5;cursor:not-allowed"' : '').'>'.($assessmentSavedReady ? 'Edit Assessment' : 'Create Assessment').'</button><button type="submit" id="submitAssessmentBtn" class="hz-btn hz-btn--primary" style="'.($assessmentSavedReady ? '' : 'display:none').'">Send assessment links</button><button type="button" id="applyOnBehalfToggleBtn" class="secondary" onclick="toggleApplyOnBehalfPanel()">Submit for Candidate</button></div></div></form>';
     }
     echo '</div>';
@@ -12763,32 +14835,40 @@ if ($action === 'dashboard') {
     }
     $uid = current_user()['id'];
     $activeAssessmentId = (int)($_SESSION['assessment_id'] ?? 0);
-    if ($activeAssessmentId > 0) {
-        $stmt = $db->prepare('SELECT i.*, rep.id AS eval_report_id, rep.is_selected AS eval_is_selected, rep.is_onboarded AS eval_is_onboarded, rep.onboarding_decision AS eval_onboarding_decision FROM assessment_invitations i LEFT JOIN candidate_evaluation_reports rep ON rep.id = i.evaluation_report_id WHERE i.invited_by_user_id=? AND i.assessment_generation_id=? ORDER BY i.id DESC');
-        $stmt->execute([$uid, $activeAssessmentId]);
-    } else {
-        $stmt = $db->prepare('SELECT i.*, rep.id AS eval_report_id, rep.is_selected AS eval_is_selected, rep.is_onboarded AS eval_is_onboarded, rep.onboarding_decision AS eval_onboarding_decision FROM assessment_invitations i LEFT JOIN candidate_evaluation_reports rep ON rep.id = i.evaluation_report_id WHERE i.invited_by_user_id=? ORDER BY i.id DESC');
-        $stmt->execute([$uid]);
-    }
+    // REC-14: the status table is filtered by job, defaulting to the job in context (0 = all jobs).
+    $invJobFilter = isset($_GET['inv_job']) ? max(0, (int)$_GET['inv_job']) : $activeSrcAssess;
+    $invJobsStmt = $db->prepare('SELECT DISTINCT j.id, j.role_or_topic, j.job_ref_code FROM assessment_invitations i JOIN assessment_generations a ON a.id=i.assessment_generation_id JOIN jd_uploads j ON j.id=a.source_material_id WHERE i.invited_by_user_id=? ORDER BY j.id DESC');
+    $invJobsStmt->execute([$uid]);
+    $invJobs = $invJobsStmt->fetchAll();
+    $stmt = $db->prepare('SELECT i.*, rep.id AS eval_report_id, rep.is_selected AS eval_is_selected, rep.is_onboarded AS eval_is_onboarded, rep.onboarding_decision AS eval_onboarding_decision, j.id AS inv_job_id, j.role_or_topic AS inv_job_title, j.job_ref_code AS inv_job_ref FROM assessment_invitations i LEFT JOIN assessment_generations ag ON ag.id = i.assessment_generation_id LEFT JOIN jd_uploads j ON j.id = ag.source_material_id LEFT JOIN candidate_evaluation_reports rep ON rep.id = i.evaluation_report_id WHERE i.invited_by_user_id=?' . ($invJobFilter > 0 ? ' AND ag.source_material_id=?' : '') . ' ORDER BY i.id DESC');
+    $stmt->execute($invJobFilter > 0 ? [$uid, $invJobFilter] : [$uid]);
     $rows = $stmt->fetchAll();
     $invIcons = jd_assigned_meta_icons();
     echo '<div class="panel" style="margin-top:16px"><div class="kpi" style="margin-bottom:14px"><div><h3 style="margin:0">Candidate assessment status</h3><p class="muted small" style="margin:4px 0 0">Manage assessment links, generated candidate portal credentials, evaluation status, and resend email invitations'.($activeAssessmentId > 0 ? ' for the active generated assessment.' : ' to candidates.').'</p></div><span class="badge">'.count($rows).' total</span></div>';
-    echo '<div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search candidate or email...','cols'=>['Status','Portal Login','Email Status','Evaluation Status']]).'><tr><th>Name</th><th>Email</th><th>Status</th><th>Portal Login</th><th>Email Status</th><th>Assessment Link</th><th>Evaluation Status</th><th>Actions</th></tr>';
+    $invJobOpts = '<option value="0"'.($invJobFilter === 0 ? ' selected' : '').'>All jobs</option>';
+    $invJobSeen = false;
+    foreach ($invJobs as $ij) {
+        if ((int)$ij['id'] === $invJobFilter) $invJobSeen = true;
+        $invJobOpts .= '<option value="'.(int)$ij['id'].'"'.((int)$ij['id'] === $invJobFilter ? ' selected' : '').'>'.e((trim((string)$ij['job_ref_code']) !== '' ? trim((string)$ij['job_ref_code']).' — ' : '').(trim((string)$ij['role_or_topic']) ?: 'Job')).'</option>';
+    }
+    if ($invJobFilter > 0 && !$invJobSeen) $invJobOpts .= '<option value="'.$invJobFilter.'" selected>'.e($ctxJob ? ((trim((string)($ctxJob['job_ref_code'] ?? '')) !== '' ? trim((string)$ctxJob['job_ref_code']).' — ' : '').(trim((string)$ctxJob['role_or_topic']) ?: 'Job')) : 'Selected job').'</option>';
+    echo '<form method="get" action="'.e(route_url('assessment')).'" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 12px"><label for="invJobFilter" class="small" style="margin:0;font-weight:600">Job</label><select id="invJobFilter" name="inv_job" onchange="this.form.submit()" style="max-width:420px;margin:0">'.$invJobOpts.'</select><noscript><button type="submit" class="secondary btn-sm">Show</button></noscript></form>';
+    echo '<div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search candidate or email...','cols'=>['Status','Portal Login','Email Status','Evaluation Status']]).'><tr><th>Name</th><th>Job</th><th>Email</th><th>Status</th><th>Portal Login</th><th>Email Status</th><th>Assessment Link</th><th>Evaluation Status</th><th>Actions</th></tr>';
     foreach($rows as $row){
         $statusVal = (string)($row['status'] ?: 'pending');
         $isSubmitted = ($statusVal === 'submitted');
         $link = application_base_url().'/candidate-assessment?token='.urlencode((string)$row['invitation_token']);
         $emailVal = (string)($row['candidate_email'] ?? '');
         $needsRealEmail = ($emailVal === '' || str_ends_with(strtolower($emailVal), '@assessment.local'));
-        $deliveryLabel = match ((string)($row['email_delivery_status'] ?? '')) {
+        $deliveryLabel = $needsRealEmail ? 'No email on file: copy the link and share it yourself' : match ((string)($row['email_delivery_status'] ?? '')) {
             'sent' => 'Sent',
-            'smtp_not_configured' => 'SMTP unavailable',
-            'portal' => 'Portal login',
+            'smtp_not_configured' => 'Email could not be sent',
+            'portal' => 'Not emailed',
             'not_sent' => 'Not sent',
             default => 'Link ready',
         };
         $loginCell = !empty($row['login_created'])
-            ? '<span class="badge" style="background:#ecfdf5!important;color:#065f46!important">Login Created</span><br><span class="small muted">Temporary password emailed</span>'
+            ? '<span class="badge" style="background:#ecfdf5!important;color:#065f46!important">Login Created</span><br><span class="small muted">'.((string)($row['email_delivery_status'] ?? '') === 'sent' ? 'Temporary password emailed' : 'Not emailed: share the temporary password yourself').'</span>'
             : '<span class="muted small">—</span>';
         $evalRepIdInv = (int)($row['eval_report_id'] ?? 0);
         $evalPillsInv = render_eval_status_pills(
@@ -12799,17 +14879,20 @@ if ($action === 'dashboard') {
         );
         echo '<tr>';
         echo '<td><strong>'.e($row['candidate_name'] ?: 'Candidate').'</strong></td>';
+        echo '<td>'.e(trim((string)($row['inv_job_title'] ?? '')) ?: '—').(trim((string)($row['inv_job_ref'] ?? '')) !== '' ? '<br><span class="muted small">'.e(trim((string)$row['inv_job_ref'])).'</span>' : '').'</td>';
         echo '<td>';
         if ($isSubmitted) {
-            echo $needsRealEmail ? '<span class="muted">—</span>' : e($emailVal);
+            echo $needsRealEmail ? '<span class="muted">No email</span>' : e($emailVal);
         } elseif ($needsRealEmail) {
             $formId = 'resend_form_' . (int)$row['id'];
-            echo '<input id="resend_email_'.(int)$row['id'].'" form="'.e($formId).'" class="inline-email-input" type="text" inputmode="email" name="candidate_email" placeholder="Enter candidate email"><div id="resend_email_err_'.(int)$row['id'].'" class="field-error" style="margin-top:4px;margin-bottom:0"></div>';
+            echo '<span class="badge" style="margin-bottom:4px">No email</span><br><input id="resend_email_'.(int)$row['id'].'" form="'.e($formId).'" class="inline-email-input" type="text" inputmode="email" name="candidate_email" placeholder="Enter candidate email"><div id="resend_email_err_'.(int)$row['id'].'" class="field-error" style="margin-top:4px;margin-bottom:0"></div>';
         } else {
             echo e($emailVal);
         }
         echo '</td>';
-        echo '<td><span class="badge">'.e($statusVal).'</span></td>';
+        $invExpired = invitation_is_expired($row);
+        $invExpiry = $isSubmitted ? '' : invitation_effective_expiry($row);
+        echo '<td><span class="badge">'.e($invExpired ? 'Expired' : ucwords(str_replace('_', ' ', $statusVal))).'</span>'.($invExpiry !== '' && empty($row['started_at']) ? '<br><span class="small muted">'.($invExpired ? 'Link expired ' : 'Link expires ').e(date('d M Y', (int)strtotime($invExpiry))).'</span>' : '').'</td>';
         echo '<td>'.$loginCell.'</td>';
         if ($isSubmitted) {
             echo '<td><span class="muted">—</span></td>';
@@ -12829,6 +14912,7 @@ if ($action === 'dashboard') {
             echo '<td><div class="table-actions" style="flex-wrap:nowrap"><form id="resend_form_'.(int)$row['id'].'" class="resend-invite-form" data-email-input="resend_email_'.(int)$row['id'].'" data-email-err="resend_email_err_'.(int)$row['id'].'" method="post" style="margin:0" novalidate><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="resend-invitation"><input type="hidden" name="invitation_id" value="'.(int)$row['id'].'">';
             if (!$needsRealEmail) echo '<input type="hidden" name="candidate_email" value="'.e($emailVal).'">';
             echo '<button type="submit" class="icon-action-btn" title="Resend Email" aria-label="Resend Email">'.$invIcons['resend'].'</button></form>';
+            echo '<form method="post" style="margin:0"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="extend-invitation"><input type="hidden" name="invitation_id" value="'.(int)$row['id'].'"><button type="submit" class="secondary btn-sm" title="Give the candidate '.INVITATION_VALID_DAYS.' more days to open this link">Extend '.INVITATION_VALID_DAYS.' days</button></form>';
             if ($evalRepIdInv > 0) {
                 echo render_open_report_btn($evalRepIdInv, $invIcons['report'], 'icon-action-btn', true, 'View Evaluation Report');
             }
@@ -12836,7 +14920,7 @@ if ($action === 'dashboard') {
         }
         echo '</tr>';
     }
-    if(!$rows) echo '<tr><td colspan="8" class="muted">No invitations created yet.</td></tr>';
+    if(!$rows) echo '<tr><td colspan="9" class="muted">'.($invJobFilter > 0 ? 'No invitations for this job yet.' : 'No invitations created yet.').'</td></tr>';
     echo '</table></div></div>';
     echo '<script>var assessCsrf='.safe_json_encode(csrf_token()).';var assessRoleLabel='.safe_json_encode($activeRoleAssess).';var activeAssessmentId='.(int)($generatedRow['id'] ?? 0).';var currentStepperQuestions='.safe_json_encode($savedQuestionsList, '[]').';var assessmentSavedReady='.($assessmentSavedReady ? 'true' : 'false').';var assessmentLinksSent='.($linksAlreadySent ? 'true' : 'false').';var assessEditIcon='.safe_json_encode($invIcons['edit']).';var assessTrashIcon='.safe_json_encode($invIcons['delete']).';var editingQuestionIndices={};function stEsc(v){return String(v??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}function switchAssessmentStep(step){var p1=document.getElementById("stepperPanel1"),p2=document.getElementById("stepperPanel2"),f1=document.getElementById("stepperFooter1"),f2=document.getElementById("stepperFooter2"),t1=document.getElementById("stepperTab1Btn"),t2=document.getElementById("stepperTab2Btn");if(!p1||!p2)return;if(step===2&&(!Array.isArray(currentStepperQuestions)||!currentStepperQuestions.length)){var e1=document.getElementById("step1Error");if(e1){e1.textContent="Click Generate Assessment first to preview questions.";e1.style.display="block";}step=1;}var isS2=(step===2);p1.style.display=isS2?"none":"block";p2.style.display=isS2?"block":"none";if(f1)f1.style.display=isS2?"none":"flex";if(f2)f2.style.display=isS2?"flex":"none";if(t1){t1.classList.toggle("active",!isS2);t1.classList.toggle("done",isS2);}if(t2)t2.classList.toggle("active",isS2);if(isS2)renderStepperQuestions();}function renderStepperQuestions(){var wrap=document.getElementById("step2QuestionsContainer"),badge=document.getElementById("step2QCountBadge"),titleEl=document.getElementById("step2PreviewTitle");if(!wrap)return;if(badge)badge.textContent=currentStepperQuestions.length+" question"+(currentStepperQuestions.length===1?"":"s");if(titleEl)titleEl.textContent="Preview Assessment Questions & Answers ("+assessRoleLabel+" Assessment)";if(!currentStepperQuestions.length){wrap.innerHTML=\'<p class="muted small">No questions left. Return to Configuration and regenerate.</p>\';return;}var html="";currentStepperQuestions.forEach(function(q,idx){var qText=String(q.question_text||"");var qType=String(q.question_type||"MCQ");var qComp=String(q.competency||"Technical Knowledge");var qPts=Number(q.points||1)||1;var opts=Array.isArray(q.options)?q.options:[];var corr=String(q.correct_answer||q.rubric||"");var ansField=qType==="MCQ"?"correct_answer":"rubric";var isEdit=Boolean(editingQuestionIndices[idx]);html+=\'<div class="q-edit-card" data-q-idx="\'+idx+\'"><div class="kpi" style="margin-bottom:8px"><div class="table-actions"><span class="badge">Question #\'+(idx+1)+\'</span><span class="badge" style="background:#f1f5f9!important;color:#475569!important">\'+stEsc(qComp)+\'</span><span class="badge" style="background:#f1f5f9!important;color:#475569!important">\'+stEsc(qType)+\'</span><span class="badge" style="background:#f0fdf4!important;color:#166534!important">\'+qPts+\' mark\'+(qPts===1?"":"s")+\'</span></div><div class="table-actions"><button type="button" class="icon-action-btn q-edit-toggle-btn\'+(isEdit?" active":"")+\'" data-q-idx="\'+idx+\'" title="\'+(isEdit?"Done Editing":"Edit Question")+\'" aria-label="\'+(isEdit?"Done Editing":"Edit Question")+\'">\'+assessEditIcon+\'</button><button type="button" class="icon-action-btn icon-danger q-del-btn" data-q-idx="\'+idx+\'" title="Delete Question" aria-label="Delete Question">\'+assessTrashIcon+\'</button></div></div>\';if(isEdit){html+=\'<label>Question Text</label><textarea class="q-edit-text" data-q-idx="\'+idx+\'" data-field="question_text" rows="2">\'+stEsc(qText)+\'</textarea>\';if(opts.length){html+=\'<div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:8px;margin-top:8px">\';opts.forEach(function(opt,oi){html+=\'<div><label class="small">Option \'+(oi+1)+\'</label><input type="text" class="q-edit-opt" data-q-idx="\'+idx+\'" data-opt-idx="\'+oi+\'" value="\'+stEsc(opt)+\'"></div>\';});html+=\'</div>\';}html+=\'<div style="display:grid;grid-template-columns:3fr 1fr;gap:10px;margin-top:8px"><div><label class="small">\'+(qType==="MCQ"?"Correct Answer":"Reference Rubric / Answer")+\'</label><input type="text" class="q-edit-answer" data-q-idx="\'+idx+\'" data-field="\'+ansField+\'" value="\'+stEsc(corr)+\'"></div><div><label class="small">Marks</label><input type="number" min="1" class="q-edit-points" data-q-idx="\'+idx+\'" data-field="points" value="\'+qPts+\'"></div></div><div style="margin-top:10px;display:flex;justify-content:flex-end"><button type="button" class="secondary btn-sm q-done-edit-btn" data-q-idx="\'+idx+\'">Done Editing</button></div>\';}else{html+=\'<div style="font-weight:600;color:#0f172a;line-height:1.5">\'+stEsc(qText)+\'</div>\';if(opts.length){var letters=["A","B","C","D","E","F"];html+=\'<div class="q-preview-opts">\';opts.forEach(function(opt,oi){var isMatch=(corr.trim()!==""&&String(opt||"").trim().toLowerCase()===corr.trim().toLowerCase());html+=\'<div class="q-preview-opt\'+(isMatch?" is-correct":"")+\'"><strong>\'+(letters[oi]||String(oi+1))+\'.</strong> \'+stEsc(opt)+\'</div>\';});html+=\'</div>\';}if(corr){html+=\'<p class="small" style="color:#177245;margin:8px 0 0"><strong>\'+(qType==="MCQ"?"Correct Answer":"Reference Rubric / Answer")+\':</strong> \'+stEsc(corr)+\'</p>\';}}html+=\'</div>\';});wrap.innerHTML=html;wrap.oninput=function(e){var t=e.target;if(!t)return;var qIdx=Number(t.getAttribute("data-q-idx"));if(isNaN(qIdx)||!currentStepperQuestions[qIdx])return;if(t.classList.contains("q-edit-opt")){var oIdx=Number(t.getAttribute("data-opt-idx"));if(Array.isArray(currentStepperQuestions[qIdx].options))currentStepperQuestions[qIdx].options[oIdx]=t.value;return;}var f=t.getAttribute("data-field");if(f==="points")currentStepperQuestions[qIdx].points=Math.max(1,Number(t.value)||1);else if(f)currentStepperQuestions[qIdx][f]=t.value;};wrap.onclick=function(e){var editBtn=e.target.closest(".q-edit-toggle-btn,.q-done-edit-btn");if(editBtn){var eIdx=Number(editBtn.getAttribute("data-q-idx"));if(!isNaN(eIdx)){syncStepperInputsToState();editingQuestionIndices[eIdx]=!editingQuestionIndices[eIdx];renderStepperQuestions();}return;}var btn=e.target.closest(".q-del-btn");if(!btn)return;var qIdx=Number(btn.getAttribute("data-q-idx"));if(!isNaN(qIdx))deleteStepperQuestion(qIdx);};}function syncStepperInputsToState(){var cards=document.querySelectorAll("#step2QuestionsContainer .q-edit-card");cards.forEach(function(card){var idx=Number(card.getAttribute("data-q-idx"));if(isNaN(idx)||!currentStepperQuestions[idx])return;var qt=card.querySelector(".q-edit-text");if(qt)currentStepperQuestions[idx].question_text=qt.value;var optInputs=card.querySelectorAll(".q-edit-opt");if(optInputs.length){currentStepperQuestions[idx].options=Array.from(optInputs).map(function(i){return i.value;});}var ans=card.querySelector(".q-edit-answer");if(ans){if((currentStepperQuestions[idx].question_type||"MCQ")==="MCQ")currentStepperQuestions[idx].correct_answer=ans.value;else currentStepperQuestions[idx].rubric=ans.value;}var pts=card.querySelector(".q-edit-points");if(pts)currentStepperQuestions[idx].points=Math.max(1,Number(pts.value)||1);});}function updateStepperQuestionField(idx,key,val){if(currentStepperQuestions[idx])currentStepperQuestions[idx][key]=val;}function updateStepperOption(idx,optIdx,val){if(currentStepperQuestions[idx]&&Array.isArray(currentStepperQuestions[idx].options))currentStepperQuestions[idx].options[optIdx]=val;}function deleteStepperQuestion(idx){syncStepperInputsToState();if(currentStepperQuestions.length<=1){var e2=document.getElementById("step2Error");if(e2){e2.textContent="At least one question must remain in the assessment.";e2.style.display="block";}return;}currentStepperQuestions.splice(idx,1);editingQuestionIndices={};renderStepperQuestions();}function openAssessmentStepperModal(){if(assessmentLinksSent&&assessmentSavedReady)return;var m=document.getElementById("assessmentStepperModal"),e1=document.getElementById("step1Error"),e2=document.getElementById("step2Error"),t=document.getElementById("assessmentStepperModalTitle");if(!m)return;if(e1)e1.style.display="none";if(e2)e2.style.display="none";editingQuestionIndices={};if(t)t.textContent=(assessmentSavedReady?"Edit Assessment":"Create Assessment");m.classList.add("open");if(assessmentSavedReady&&currentStepperQuestions.length>0)switchAssessmentStep(2);else switchAssessmentStep(1);}function closeAssessmentStepperModal(){var m=document.getElementById("assessmentStepperModal");if(m)m.classList.remove("open");}function generateAssessmentInStepper(){var e1=document.getElementById("step1Error"),btn=document.getElementById("stepGenerateBtn");var numQ=Number((document.getElementById("stepNumQuestions")||{}).value||0);var qType=((document.getElementById("stepQuestionType")||{}).value||"").trim();var diff=((document.getElementById("stepDifficulty")||{}).value||"").trim();var dur=Number((document.getElementById("stepDuration")||{}).value||0);var marks=Number((document.getElementById("stepMarks")||{}).value||0);var topic=((document.getElementById("stepTopicInput")||{}).value||"").trim();if(isNaN(numQ)||numQ<2||numQ>50||!qType||!diff||isNaN(dur)||dur<1||isNaN(marks)||marks<1){if(e1){e1.textContent="Complete all mandatory assessment configuration fields (Questions >= 2, Type, Difficulty, Duration >= 1, Marks >= 1).";e1.style.display="block";}return;}if(e1)e1.style.display="none";if(btn){btn.disabled=true;btn.textContent="Generating...";}var fd=new FormData();fd.append("_csrf",assessCsrf);fd.append("_action","generate-assessment");fd.append("ajax","1");fd.append("topic_name",topic);fd.append("num_questions",String(numQ));fd.append("question_type",qType);fd.append("difficulty",diff);fd.append("duration_minutes",String(dur));fd.append("marks_per_question",String(marks));if((document.getElementById("stepShuffleQ")||{}).checked)fd.append("shuffle_questions","1");if((document.getElementById("stepShuffleOpts")||{}).checked)fd.append("shuffle_options","1");if((document.getElementById("stepAutoSave")||{}).checked)fd.append("auto_save_answers","1");fetch(window.location.href,{method:"POST",body:fd}).then(function(r){return r.json();}).then(function(res){if(!res||!res.ok){if(e1){e1.textContent=(res&&res.error)?res.error:"Failed to generate assessment questions.";e1.style.display="block";}return;}activeAssessmentId=Number(res.assessment_id||0);currentStepperQuestions=Array.isArray(res.payload&&res.payload.questions)?res.payload.questions:[];editingQuestionIndices={};switchAssessmentStep(2);}).catch(function(){if(e1){e1.textContent="Network error while generating assessment.";e1.style.display="block";}}).finally(function(){if(btn){btn.disabled=false;btn.textContent="Generate Assessment";}});}function saveAssessmentQuestionsInStepper(){syncStepperInputsToState();var e2=document.getElementById("step2Error"),btn=document.getElementById("stepSaveBtn");if(!currentStepperQuestions.length){if(e2){e2.textContent="At least one question is required to save the assessment.";e2.style.display="block";}return;}for(var i=0;i<currentStepperQuestions.length;i++){if(!String(currentStepperQuestions[i].question_text||"").trim()){if(e2){e2.textContent="Question #"+(i+1)+" text cannot be empty.";e2.style.display="block";}return;}}if(e2)e2.style.display="none";if(btn){btn.disabled=true;btn.textContent="Saving...";}var fd=new FormData();fd.append("_csrf",assessCsrf);fd.append("_action","save-assessment-questions");fd.append("ajax","1");fd.append("assessment_id",String(activeAssessmentId));fd.append("questions_json",JSON.stringify(currentStepperQuestions));fetch(window.location.href,{method:"POST",body:fd}).then(function(r){return r.json();}).then(function(res){if(!res||!res.ok){if(e2){e2.textContent=(res&&res.error)?res.error:"Failed to save assessment questions.";e2.style.display="block";}return;}assessmentSavedReady=true;activeAssessmentId=Number(res.assessment_id||activeAssessmentId);currentStepperQuestions=Array.isArray(res.payload&&res.payload.questions)?res.payload.questions:currentStepperQuestions;var openBtn=document.getElementById("openAssessmentStepperBtn"),subBtn=document.getElementById("submitAssessmentBtn"),toast=document.getElementById("assessmentSavedToast"),mTitle=document.getElementById("assessmentStepperModalTitle");if(openBtn)openBtn.textContent="Edit Assessment";if(mTitle)mTitle.textContent="Edit Assessment";if(subBtn)subBtn.style.display="inline-flex";if(toast)toast.style.display="block";closeAssessmentStepperModal();}).catch(function(){if(e2){e2.textContent="Network error while saving assessment.";e2.style.display="block";}}).finally(function(){if(btn){btn.disabled=false;btn.textContent="Save";}});}document.addEventListener("keydown",function(e){if(e.key==="Escape")closeAssessmentStepperModal();});function toggleApplyOnBehalfPanel(forceState){var sec=document.getElementById("applyOnBehalfSection");if(!sec)return;var open=typeof forceState==="boolean"?forceState:(sec.style.display==="none");sec.style.display=open?"block":"none";if(open){var topChecked=new Set();document.querySelectorAll(".cand-link-checkbox:checked").forEach(function(c){topChecked.add(String(c.value));});var bCbs=document.querySelectorAll(".behalf-cand-cb");if(topChecked.size>0&&bCbs.length){bCbs.forEach(function(bc){bc.checked=topChecked.has(String(bc.value));});}var allB=document.getElementById("selectAllBehalfCands");if(allB&&bCbs.length){allB.checked=Array.from(bCbs).every(function(bc){return bc.checked;});}sec.scrollIntoView({behavior:"smooth",block:"start"});}}document.querySelectorAll(".copy-link-btn").forEach(function(btn){btn.addEventListener("click",function(){var link=this.getAttribute("data-link");if(navigator.clipboard){navigator.clipboard.writeText(link);}var origHtml=this.innerHTML;this.innerHTML='.safe_json_encode($invIcons['copied']).';this.title="Copied!";setTimeout(function(){btn.innerHTML=origHtml;btn.title="Copy Link";},1500);});});document.querySelectorAll(".resend-invite-form").forEach(function(rf){var inpId=rf.getAttribute("data-email-input"),errId=rf.getAttribute("data-email-err"),inp=inpId?document.getElementById(inpId):null;if(inp){attachCustomValidation(rf,[{id:inpId,errId:errId,validate:function(v){var s=v.trim();if(!s)return "Candidate email is required.";return !TA_EMAIL_RX.test(s)?"Enter a valid email address.":"";}}]);}});(function(){var selForm=document.getElementById("selectiveResumeLinksForm"),allCb=document.getElementById("selectAllResumeLinks"),cbs=document.querySelectorAll(".cand-link-checkbox"),countLbl=document.getElementById("selectedCandCountLabel"),errEl=document.getElementById("selectiveLinksError"),clearBtn=document.getElementById("clearSelectedCandsBtn");function updateCount(){var total=cbs.length,checked=0;cbs.forEach(function(c){if(c.checked)checked++;});if(allCb)allCb.checked=total>0&&checked===total;if(countLbl)countLbl.textContent=checked+" of "+total+" candidate(s) selected";if(checked>0&&errEl)errEl.style.display="none";}cbs.forEach(function(c){c.addEventListener("change",updateCount);});if(allCb)allCb.addEventListener("change",function(){var v=this.checked;cbs.forEach(function(c){var tr=c.closest("tr");if(!v||!tr||tr.style.display!=="none")c.checked=v;});updateCount();});if(clearBtn)clearBtn.addEventListener("click",function(){cbs.forEach(function(c){c.checked=false;});updateCount();});if(selForm)selForm.addEventListener("submit",function(e){if(!assessmentSavedReady||!activeAssessmentId){e.preventDefault();if(errEl){errEl.textContent="Click Create Assessment, generate and save questions first.";errEl.style.display="block";}return false;}var any=false;cbs.forEach(function(c){if(c.checked)any=true;});if(!any){e.preventDefault();if(errEl){errEl.textContent="Select at least one candidate to submit and send invitations.";errEl.style.display="block";}return false;}if(errEl)errEl.style.display="none";return true;});updateCount();var bf=document.getElementById("applyOnBehalfForm"),allBehalf=document.getElementById("selectAllBehalfCands"),bCbs=document.querySelectorAll(".behalf-cand-cb"),bErr=document.getElementById("applyBehalfError"),bInputs=document.querySelectorAll(".behalf-remark-input");if(allBehalf){allBehalf.addEventListener("change",function(){var v=this.checked;bCbs.forEach(function(c){var tr=c.closest("tr");if(!v||!tr||tr.style.display!=="none")c.checked=v;});});}bCbs.forEach(function(c){c.addEventListener("change",function(){if(allBehalf)allBehalf.checked=bCbs.length>0&&Array.from(bCbs).every(function(x){return x.checked;});if(bErr)bErr.style.display="none";var rid=c.value,rEl=document.getElementById("behalf_remark_"+rid),rErr=document.getElementById("behalf_remark_err_"+rid);if(!c.checked){if(rEl)rEl.classList.remove("is-invalid");if(rErr)rErr.style.display="none";}});});bInputs.forEach(function(inp){inp.addEventListener("input",function(){inp.classList.remove("is-invalid");var rid=inp.getAttribute("data-resume-id"),rErr=document.getElementById("behalf_remark_err_"+rid);if(rErr)rErr.style.display="none";});});if(bf){bf.addEventListener("submit",function(e){var ok=true,checkedCbs=Array.from(bCbs).filter(function(c){return c.checked;});if(!checkedCbs.length){if(bErr){bErr.textContent="Select at least one candidate to submit.";bErr.style.display="block";}ok=false;}else{if(bErr)bErr.style.display="none";checkedCbs.forEach(function(c){var rid=c.value,rEl=document.getElementById("behalf_remark_"+rid),rErr=document.getElementById("behalf_remark_err_"+rid);if(!rEl||rEl.value.trim()===""){if(rEl)rEl.classList.add("is-invalid");if(rErr){rErr.textContent="Enter remarks for this candidate.";rErr.style.display="block";}ok=false;}});}if(!ok){e.preventDefault();return false;}return true;});}})();</script>';
     echo '<div class="actions"><a class="hz-btn hz-btn--secondary hz-back-btn" href="'.e(route_url('match')).'">Back to Job Match</a></div>';
@@ -12850,17 +14934,70 @@ if ($action === 'dashboard') {
     $cmpVerCa = (int)@filemtime(__DIR__ . '/css/components.css');
     $v3VerCa = (int)@filemtime(__DIR__ . '/css/app-v3.css');
     echo '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><base href="'.e(app_base_path().'/').'"><title>Candidate Assessment - Hirenza</title><link rel="icon" type="image/svg+xml" href="assets/hirenza-icon-color.svg?v='.$candIcoVer.'"><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Open+Sans:wght@400;600;700&display=swap"><link rel="stylesheet" href="css/tokens.css?v='.$tokVerCa.'"><link rel="stylesheet" href="css/components.css?v='.$cmpVerCa.'"><link rel="stylesheet" href="css/app-v3.css?v='.$v3VerCa.'"><style>body{margin:0;font-family:"Open Sans",system-ui,sans-serif;color:var(--hz-text-primary);min-height:100vh}.wrap{width:min(920px,calc(100% - 32px));margin:28px auto}.panel{background:rgba(255,255,255,.86);border:1px solid rgba(255,255,255,.95);border-radius:24px;padding:26px;box-shadow:0 10px 30px rgba(118,89,217,.08)}.question{background:#fff;border:1px solid #eeeaf8;border-left:4px solid var(--hz-primary);border-radius:16px;padding:22px}textarea,input[type=text]{width:100%;border:1px solid var(--hz-border-input);border-radius:10px;padding:10px 12px;font-family:inherit}label.option{display:flex;align-items:center;gap:10px;padding:12px 14px;border:1px solid var(--hz-border-input);border-radius:12px;margin:8px 0;background:#fff;cursor:pointer}label.option:hover{border-color:var(--hz-primary);background:#faf8ff}button{border:1px solid transparent;border-radius:999px;background:linear-gradient(135deg,#7659d9,#5f4fcf);color:#fff;min-height:42px;padding:0 20px;font-weight:600;cursor:pointer;font-family:inherit;box-shadow:0 6px 16px rgba(118,89,217,.22)}button.secondary{background:#fff;color:var(--hz-deep-purple);border-color:var(--hz-border-input);box-shadow:none}button:disabled{opacity:.45;cursor:not-allowed;box-shadow:none}.error{color:var(--hz-error-text);font-weight:600}.muted{color:var(--hz-text-secondary)}.kpi{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap}.timer{font-family:Consolas,monospace;font-weight:700;color:var(--hz-deep-purple);background:#f3efff;padding:6px 12px;border-radius:999px}.progress{height:8px;background:#ece8f8;border-radius:999px;overflow:hidden}.progress span{display:block;height:100%;background:linear-gradient(90deg,#7659d9,#8fa8ff);border-radius:999px}.assessment-actions{display:flex;justify-content:space-between;gap:12px;margin-top:20px}.pill{display:inline-flex;align-items:center;padding:5px 12px;border-radius:999px;background:#f0eafe;color:var(--hz-deep-purple);font-size:12px;font-weight:600;margin-right:6px}</style></head><body class="v3"><div class="wrap"><div class="report-brand-bar" style="border-bottom:0;margin-bottom:14px"><img class="brand-logo-color" src="assets/hirenza-logo-color.svg?v='.$candLogoVer.'" alt="Hirenza — Where Talent Meets Intelligence." style="max-width:168px"></div>';
-    if(!$invite){echo '<div class="panel"><p class="error">Invitation is invalid or has expired.</p></div></div></body></html>';exit;}
+    if(!$invite){echo '<div class="panel"><p class="error">This assessment link is not valid. Check that you opened the full link from your invitation, or ask your recruiter for a new one.</p></div></div></body></html>';exit;}
+    if(invitation_is_expired($invite)){echo '<div class="panel"><p class="error">'.e(invitation_expired_message()).'</p></div></div></body></html>';exit;}
     if($invite['status']==='submitted'){header('Location: ' . route_url('public-report', ['token' => $token]));exit;}
+    if(!isset($_COOKIE[session_name()])&&!assessment_claim_session($db, (int)$invite['id'])){if(empty($_GET['ckchk'])&&!headers_sent()){header('Location: '.route_url('candidate-assessment',['token'=>$token,'ckchk'=>1]));exit;}echo '<div class="panel"><div style="text-align:center;padding:24px 8px"><h2 style="margin:0 0 10px;color:#b91c1c">Cookies are blocked</h2><p class="muted" style="margin:0 0 18px;line-height:1.6">'.e(assessment_cookies_blocked_message()).'</p><button type="button" onclick="window.location.reload()">Retry</button></div></div></div></body></html>';exit;}
     if(!assessment_claim_session($db, (int)$invite['id'])){echo '<div class="panel"><div style="text-align:center;padding:24px 8px"><h2 style="margin:0 0 10px;color:#b91c1c">Assessment already open in another browser or device</h2><p class="muted" style="margin:0 0 18px;line-height:1.6">For a fair assessment, you can attempt it in only one browser at a time.<br>Please continue where the assessment is already open. If you have closed it there, wait about '.(int)ceil(ASSESSMENT_SESSION_STALE_SECONDS / 60 + 0.5).' minutes and click Retry.</p><button type="button" onclick="window.location.reload()">Retry</button></div></div></div></body></html>';exit;}
-    $db->prepare('UPDATE assessment_invitations SET started_at=NOW() WHERE id=? AND started_at IS NULL')->execute([(int)$invite['id']]);
+    // CAND-06: the clock starts when the candidate presses Start on the instructions page, not when the link opens.
+    $caStartErr = '';
+    if ($_SERVER['REQUEST_METHOD'] === 'POST' && (string)($_POST['_action'] ?? '') === 'start-assessment') {
+        $caCsrfOk = hash_equals(csrf_token(), (string)($_POST['_csrf'] ?? ''));
+        if ($caCsrfOk) {
+            $db->prepare('UPDATE assessment_invitations SET started_at=NOW() WHERE id=? AND started_at IS NULL')->execute([(int)$invite['id']]);
+        }
+        if ($caCsrfOk || !empty($invite['started_at'])) {
+            header('Location: ' . route_url('candidate-assessment', ['token' => $token]));
+            exit;
+        }
+        $caStartErr = 'The assessment could not be started: this browser did not keep your session. ' . assessment_cookies_blocked_message() . ' Then reload the page and press Start again.'; // BRW-01 wording (group E)
+    }
+    if (empty($invite['started_at'])) {
+        assessment_release_session($db, (int)$invite['id']);
+        $caGen = $db->prepare('SELECT a.questions, a.num_questions, j.role_or_topic FROM assessment_generations a LEFT JOIN jd_uploads j ON j.id=a.source_material_id WHERE a.id=? LIMIT 1');
+        $caGen->execute([(int)$invite['assessment_generation_id']]);
+        $caRow = $caGen->fetch() ?: [];
+        $caPayload = json_decode((string)($caRow['questions'] ?? ''), true) ?: [];
+        $caCount = count((array)($caPayload['questions'] ?? [])) ?: (int)($caRow['num_questions'] ?? 0);
+        $caMins = (int)($invite['duration_minutes'] ?? 0);
+        if ($caMins <= 0) $caMins = 30;
+        $caJob = trim((string)($caRow['role_or_topic'] ?? ''));
+        echo '<div class="panel" id="assessIntro"><h1 style="margin:0 0 6px">Before you start</h1><p class="muted" style="margin:0 0 16px">'.($caJob !== '' ? 'Assessment for <strong style="color:var(--hz-text-primary)">'.e($caJob).'</strong>' : 'Candidate assessment').'</p>';
+        if ($caStartErr !== '') echo '<p class="error" role="alert">'.e($caStartErr).'</p>';
+        echo '<div style="display:flex;flex-wrap:wrap;gap:12px;margin:0 0 18px"><div style="flex:1 1 140px;background:#f3efff;border-radius:14px;padding:12px 16px"><span class="muted small">Questions</span><div style="font-size:22px;font-weight:700;color:var(--hz-deep-purple)">'.(int)$caCount.'</div></div><div style="flex:1 1 140px;background:#f3efff;border-radius:14px;padding:12px 16px"><span class="muted small">Time limit</span><div style="font-size:22px;font-weight:700;color:var(--hz-deep-purple)">'.(int)$caMins.' minutes</div></div></div>';
+        echo '<h3 style="margin:0 0 8px">Rules</h3><ul style="margin:0 0 20px;padding-left:20px;line-height:1.7"><li>The timer starts when you press <strong>Start assessment</strong> and keeps running even if you close the page.</li><li>Use one browser and one tab. The assessment locks to the browser where you start it.</li><li>Your answers are saved in this browser as you go, and you can move between questions before you submit.</li><li>When the time reaches zero, your answers are submitted automatically.</li><li>After you submit, you cannot change your answers. The hiring team reviews the result and contacts you about next steps.</li></ul>';
+        echo '<form method="post" style="margin:0"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="start-assessment"><button type="submit" id="startAssessmentBtn" style="width:100%;max-width:360px;min-height:48px;font-size:16px">Start assessment</button></form></div>';
+        echo '<script>if(navigator.cookieEnabled===false){var hzI=document.getElementById("assessIntro");if(hzI)hzI.innerHTML=\'<div style="text-align:center;padding:24px 8px"><h2 style="margin:0 0 10px;color:#b91c1c">Cookies are blocked</h2><p class="muted" style="margin:0;line-height:1.6">\'+'.safe_json_encode(assessment_cookies_blocked_message()).'+\'</p></div>\';}</script></div></body></html>';
+        exit;
+    }
     $assessClock=assessment_time_state($db, $invite);
     $gen=$db->prepare('SELECT * FROM assessment_generations WHERE id=?');$gen->execute([$invite['assessment_generation_id']]);$row=$gen->fetch();$payload=json_decode($row['questions'],true) ?: [];$questions=$payload['questions'] ?? [];
     $questionsJson=json_encode($questions,JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT);
     echo '<div class="panel"><div class="kpi"><h1>Candidate Assessment</h1><div><span class="muted small">Time remaining</span> <span class="timer" id="timer_display" role="timer" aria-live="off"></span> &nbsp; <span class="pill" id="assess_counter"></span></div></div><div class="progress" style="margin-top:12px"><span id="assess_progress" style="width:0"></span></div><div class="question" style="margin-top:18px" id="active_question"></div><form id="assessmentForm" method="post"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="submit-assessment"><input type="hidden" name="token" value="'.e($token).'">';
     echo '<div class="assessment-actions"><button class="secondary" type="button" id="prevBtn">Previous</button><div><button type="button" id="nextBtn">Next</button><button type="submit" id="submitBtn" style="display:none">Submit Assessment</button></div></div></form></div></div>';
-    echo '<script>const questions='.$questionsJson.';const duration='.(int)$assessClock['minutes'].'*60;let index=0,seconds='.(int)$assessClock['remaining'].';const endAt=Date.now()+seconds*1000;const key="assessment_'.e($token).'";let answers=JSON.parse(localStorage.getItem(key)||"{}");function esc(v){return String(v).replace(/[&<>"\\047]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\x22":"&quot;","\\047":"&#39;"}[c]))}function save(){localStorage.setItem(key,JSON.stringify(answers))}function render(){const q=questions[index];document.getElementById("assess_counter").textContent=`Question ${index+1} of ${questions.length}`;document.getElementById("assess_progress").style.width=`${((index+1)/questions.length)*100}%`;let html=`<span class="pill">${esc(q.question_type||"Question")} · ${esc(q.points||10)} pts</span><span class="pill">${esc(q.competency||"Assessment")}</span><h3>${esc(q.question_text||"")}</h3>`;if(q.question_type==="MCQ"&&(q.options||[]).length){html+=`<div>${q.options.map((o,n)=>`<label class="option"><input type="radio" name="choice_${index}" value="${esc(o)}" ${answers[index]===o?"checked":""} onchange="answers[index]=questions[index].options[${n}];save()"> ${esc(o)}</label>`).join("")}</div>`}else{html+=`<textarea id="answer_${index}" rows="6" placeholder="Type the candidate answer here..." oninput="answers[index]=this.value;save()">${esc(answers[index]||"")}</textarea>`}document.getElementById("active_question").innerHTML=html;document.getElementById("prevBtn").disabled=index===0;document.getElementById("nextBtn").style.display=index===questions.length-1?"none":"inline-block";document.getElementById("submitBtn").style.display=index===questions.length-1?"inline-block":"none"}function timer(){seconds=Math.max(0,Math.ceil((endAt-Date.now())/1000));let m=Math.floor(seconds/60),s=seconds%60;document.getElementById("timer_display").textContent=`${m}:${String(s).padStart(2,"0")}`;if(seconds<=0){syncHidden();try{localStorage.removeItem(key)}catch(e){}document.getElementById("timer_display").textContent="Time is up. Submitting...";document.getElementById("assessmentForm").submit();return}setTimeout(timer,1000)}function syncHidden(){let ta=document.querySelector("#answer_"+index);if(ta){answers[index]=ta.value;save();}let checked=document.querySelector(\'input[name="choice_\'+index+\'"]:checked\');if(checked){answers[index]=checked.value;save();}questions.forEach((_,i)=>{let h=document.querySelector(\'input[name="answer_\'+i+\'"]\');if(!h){h=document.createElement("input");h.type="hidden";h.name="answer_"+i;document.getElementById("assessmentForm").appendChild(h);}h.value=(answers[i]!==undefined&&answers[i]!==null)?String(answers[i]):"";});};document.getElementById("prevBtn").onclick=()=>{syncHidden();if(index>0){index--;render()}};document.getElementById("nextBtn").onclick=()=>{syncHidden();if(index<questions.length-1){index++;render()}};document.getElementById("assessmentForm").addEventListener("submit",function(){syncHidden();localStorage.removeItem(key)});window.__assessStart=function(){render();timer();};</script>';
+    echo '<script>const questions='.$questionsJson.';const duration='.(int)$assessClock['minutes'].'*60;let index=0,seconds='.(int)$assessClock['remaining'].';const endAt=Date.now()+seconds*1000;const key="assessment_'.e($token).'";let answers=JSON.parse(localStorage.getItem(key)||"{}");function esc(v){return String(v).replace(/[&<>"\\047]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;","\x22":"&quot;","\\047":"&#39;"}[c]))}function save(){localStorage.setItem(key,JSON.stringify(answers))}function render(){const q=questions[index];document.getElementById("assess_counter").textContent=`Question ${index+1} of ${questions.length}`;document.getElementById("assess_progress").style.width=`${((index+1)/questions.length)*100}%`;let html=`<span class="pill">${esc(q.question_type||"Question")} · ${esc(q.points||10)} pts</span><span class="pill">${esc(q.competency||"Assessment")}</span><h3>${esc(q.question_text||"")}</h3>`;if(q.question_type==="MCQ"&&(q.options||[]).length){html+=`<div>${q.options.map((o,n)=>`<label class="option"><input type="radio" name="choice_${index}" value="${esc(o)}" ${answers[index]===o?"checked":""} onchange="answers[index]=questions[index].options[${n}];save()"> ${esc(o)}</label>`).join("")}</div>`}else{html+=`<textarea id="answer_${index}" rows="6" placeholder="Type the candidate answer here..." oninput="answers[index]=this.value;save()">${esc(answers[index]||"")}</textarea>`}document.getElementById("active_question").innerHTML=html;document.getElementById("prevBtn").disabled=index===0;document.getElementById("nextBtn").style.display=index===questions.length-1?"none":"inline-block";document.getElementById("submitBtn").style.display=index===questions.length-1?"inline-block":"none"}function timer(){seconds=Math.max(0,Math.ceil((endAt-Date.now())/1000));let m=Math.floor(seconds/60),s=seconds%60;document.getElementById("timer_display").textContent=`${m}:${String(s).padStart(2,"0")}`;if(seconds<=0){syncHidden();try{localStorage.removeItem(key)}catch(e){}document.getElementById("timer_display").textContent="Time is up. Submitting...";var hzAuto=document.createElement("input");hzAuto.type="hidden";hzAuto.name="auto_submit";hzAuto.value="1";document.getElementById("assessmentForm").appendChild(hzAuto);var hzCm=document.getElementById("hzSubmitConfirm");if(hzCm)hzCm.style.display="none";document.getElementById("assessmentForm").submit();return}setTimeout(timer,1000)}function syncHidden(){let ta=document.querySelector("#answer_"+index);if(ta){answers[index]=ta.value;save();}let checked=document.querySelector(\'input[name="choice_\'+index+\'"]:checked\');if(checked){answers[index]=checked.value;save();}questions.forEach((_,i)=>{let h=document.querySelector(\'input[name="answer_\'+i+\'"]\');if(!h){h=document.createElement("input");h.type="hidden";h.name="answer_"+i;document.getElementById("assessmentForm").appendChild(h);}h.value=(answers[i]!==undefined&&answers[i]!==null)?String(answers[i]):"";});};document.getElementById("prevBtn").onclick=()=>{syncHidden();if(index>0){index--;render()}};document.getElementById("nextBtn").onclick=()=>{syncHidden();if(index<questions.length-1){index++;render()}};document.getElementById("assessmentForm").addEventListener("submit",function(ev){syncHidden();if(window.__hzSubmitGate&&window.__hzSubmitGate(ev,answers,questions,seconds))return;localStorage.removeItem(key)});window.__assessStart=function(){render();timer();};</script>';
     echo '<script>window.__hzAssessTok='.safe_json_encode((string)$token).';</script>';
+    // CAND-07: Submit asks for confirmation and says how many questions are still unanswered.
+    echo <<<'HZG'
+<div id="hzSubmitConfirm" role="dialog" aria-modal="true" aria-labelledby="hzSubmitConfirmTitle" style="display:none;position:fixed;inset:0;z-index:1000;background:rgba(37,34,56,.45);align-items:center;justify-content:center;padding:16px"><div style="background:#fff;border-radius:18px;max-width:440px;width:100%;padding:22px;box-shadow:0 20px 50px rgba(37,34,56,.25)"><h3 id="hzSubmitConfirmTitle" style="margin:0 0 8px">Submit your assessment?</h3><p id="hzSubmitConfirmText" style="margin:0 0 6px;line-height:1.6"></p><p class="muted" style="margin:0 0 18px;line-height:1.6">You cannot change your answers after you submit.</p><div style="display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap"><button type="button" class="secondary" id="hzSubmitBack">Go back</button><button type="button" id="hzSubmitYes">Submit assessment</button></div></div></div>
+<script>(function(){
+var ok=false,box=document.getElementById("hzSubmitConfirm"),firstGap=-1;
+function close(){box.style.display="none";}
+window.__hzSubmitGate=function(ev,answers,questions,seconds){
+    if(ok||seconds<=0)return false;
+    ev.preventDefault();
+    var n=questions.length,gap=0;firstGap=-1;
+    for(var i=0;i<n;i++){var a=answers[i];if(a===undefined||a===null||String(a).trim()===""){gap++;if(firstGap<0)firstGap=i;}}
+    document.getElementById("hzSubmitConfirmText").textContent=gap>0?("You have "+gap+" unanswered question"+(gap===1?"":"s")+" out of "+n+". Unanswered questions score zero."):("All "+n+" questions are answered.");
+    document.getElementById("hzSubmitBack").textContent=gap>0?"Go to first unanswered":"Go back";
+    box.style.display="flex";document.getElementById("hzSubmitBack").focus();
+    return true;
+};
+document.getElementById("hzSubmitBack").onclick=function(){close();if(firstGap>=0&&typeof index!=="undefined"&&typeof render==="function"){index=firstGap;render();}};
+document.getElementById("hzSubmitYes").onclick=function(){ok=true;this.disabled=true;close();var f=document.getElementById("assessmentForm");if(f.requestSubmit)f.requestSubmit();else f.submit();};
+document.addEventListener("keydown",function(e){if(e.key==="Escape"&&box.style.display!=="none")close();});
+})();</script>
+HZG;
     echo <<<'JS'
 <script>(function(){
 var tok=String(window.__hzAssessTok||"");
@@ -12878,6 +15015,7 @@ function release(){
 }
 function block(kind){
     if(blocked)return;blocked=true;owned=false;if(srvTimer)clearInterval(srvTimer);
+    if(kind==="cookies"){var pk=document.querySelector(".wrap .panel"),hk='<div style="text-align:center;padding:24px 8px"><h2 style="margin:0 0 10px;color:#b91c1c">Cookies are blocked</h2><p class="muted" style="margin:0 0 18px;line-height:1.6">Cookies are blocked. Allow cookies for this site to take the assessment.</p><button type="button" onclick="window.location.reload()">Retry</button></div>';if(pk){pk.innerHTML=hk;}else{document.body.innerHTML=hk;}return;}
     var other=(kind==="browser")?"another browser or device":"another tab";
     var p=document.querySelector(".wrap .panel");
     var html='<div style="text-align:center;padding:24px 8px"><h2 style="margin:0 0 10px;color:#b91c1c">Assessment already open in '+other+'</h2><p class="muted" style="margin:0 0 18px;line-height:1.6">For a fair assessment, you can attempt it in only one browser tab or window at a time.<br>Please continue where the assessment is already open'+(kind==="browser"?". If you have closed it there, wait about 2 minutes and retry.":" and close this one.")+'</p><button type="button" onclick="window.location.reload()">Retry</button></div>';
@@ -12887,7 +15025,7 @@ function srvBeat(){
     if(blocked||!owned)return;
     fetch(window.location.href,{method:"POST",body:fd("assessment-heartbeat"),credentials:"same-origin"})
         .then(function(r){return r.json();})
-        .then(function(d){if(!blocked&&d&&d.taken)block("browser");})
+        .then(function(d){if(!blocked&&d&&d.cookies_blocked){block("cookies");return;}if(!blocked&&d&&d.taken)block("browser");})
         .catch(function(){});
 }
 function acquire(){
@@ -12900,6 +15038,7 @@ function acquire(){
     if(typeof window.__assessStart==="function")window.__assessStart();
 }
 if(ch){ch.onmessage=function(ev){var d=ev.data||{};if(d.type==="probe"&&d.id!==me&&owned){ch.postMessage({type:"busy",to:d.id});}else if(d.type==="busy"&&d.to===me){gotBusy=true;}};}
+if(navigator.cookieEnabled===false){block("cookies");return;}
 if(fresh(rd())){block("tab");return;}
 if(ch){ch.postMessage({type:"probe",id:me});setTimeout(function(){if(gotBusy||fresh(rd())){block("tab");}else{acquire();}},400);}else{acquire();}
 window.addEventListener("storage",function(ev){if(ev.key!==LK||!owned)return;var c=rd();if(fresh(c)&&Number(c.since||0)<since)block("tab");});
@@ -12925,17 +15064,31 @@ JS;
         echo '<p class="error">Public report link is invalid.</p></div></div></body></html>';
         exit;
     }
-    echo '<div style="background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46;border-radius:10px;padding:14px 18px;margin-bottom:18px;font-weight:600">&#10003; Assessment completed successfully. Your answers have been submitted and evaluated.</div>';
-    echo '<h1>Assessment Report: '.e($row['candidate_name'] ?: 'Candidate').'</h1>';
+    $prInv = $db->prepare('SELECT i.started_at, i.submitted_at, i.duration_minutes, j.role_or_topic FROM assessment_invitations i LEFT JOIN assessment_generations a ON a.id=i.assessment_generation_id LEFT JOIN jd_uploads j ON j.id=a.source_material_id WHERE i.invitation_token=? LIMIT 1');
+    $prInv->execute([$token]);
+    $prInfo = $prInv->fetch() ?: [];
+    $prMins = (int)($prInfo['duration_minutes'] ?? 0);
+    if ($prMins <= 0) $prMins = 30;
+    $prStart = !empty($prInfo['started_at']) ? strtotime((string)$prInfo['started_at']) : false;
+    $prSub = !empty($prInfo['submitted_at']) ? strtotime((string)$prInfo['submitted_at']) : false;
+    // CAND-07: an automatic submit at time-out is not reported as a normal completion.
+    $prTimeUp = !empty($_SESSION['hz_assess_timeup'][$token]) || ($prStart && $prSub && ($prSub - $prStart) >= $prMins * 60);
+    if ($prTimeUp) {
+        echo '<div role="status" style="background:#fffbeb;border:1px solid #fcd34d;color:#92400e;border-radius:10px;padding:14px 18px;margin-bottom:18px;font-weight:600">Time is up. Your answers were submitted automatically.</div>';
+    } else {
+        echo '<div role="status" style="background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46;border-radius:10px;padding:14px 18px;margin-bottom:18px;font-weight:600">&#10003; Assessment completed. Thank you, your answers have been submitted.</div>';
+    }
+    echo '<h1 style="margin-bottom:4px">Assessment result</h1>'.(trim((string)($prInfo['role_or_topic'] ?? '')) !== '' ? '<p class="muted" style="margin:0 0 16px">Job: <strong>'.e(trim((string)$prInfo['role_or_topic'])).'</strong></p>' : '');
     echo render_candidate_completion_summary($row, false);
     $dashUser = current_user();
     $dashAction = $dashUser ? ($dashUser['role'] === 'candidate' ? 'candidate-dashboard' : ($dashUser['role'] === 'admin' ? 'admin-dashboard' : 'dashboard')) : 'dashboard';
-    echo '<div class="actions" style="margin-top:18px"><a class="btn" href="'.e(route_url($dashAction)).'">Dashboard</a><a class="btn secondary" href="'.e(route_url('reports')).'">Evaluation Reports</a></div>';
+    echo '<div class="actions" style="margin-top:18px"><a class="btn" href="'.e(route_url($dashAction)).'">Dashboard</a><a class="btn secondary" href="'.e(route_url($dashAction === 'candidate-dashboard' ? 'candidate-reports' : 'reports')).'">Evaluation Reports</a></div>';
     echo '</div></div></body></html>';
     exit;
 } elseif ($action === 'reports' || $action === 'candidate-reports') {
     if($action==='candidate-reports'&&current_user()['role']!=='candidate') $action='reports';
     layout_start($action==='candidate-reports'?'My Evaluation Reports':'Evaluation Reports',$action);
+    if ($action === 'reports' && current_user()['role'] !== 'candidate') render_fixf_confirm_kit();
     $role = current_user()['role'];
     if ($role !== 'account_manager' || $action === 'candidate-reports') flash();
     if($action==='candidate-reports'){
@@ -12945,8 +15098,8 @@ JS;
         $stmt->execute([$email,current_user()['id'],current_user()['id']]);
         $rows=$stmt->fetchAll();
         $candRepIcons = jd_assigned_meta_icons();
-        echo '<div class="panel"><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search...']).'><tr><th>Assessment</th><th>Overall score</th><th>Submitted</th><th>Action</th></tr>';
-        foreach($rows as $row){$pctRow=(float)$row['max_score']>0?round((float)$row['total_score']/(float)$row['max_score']*100,1).'%':'--'; echo '<tr><td><strong>'.e($row['role_or_topic'] ?: 'Assessment').'</strong></td><td>'.e($pctRow).'</td><td>'.e($row['created_at']).'</td><td>'.render_open_report_btn((int)$row['id'], $candRepIcons['view'], 'icon-action-btn', true, 'View Report').'</td></tr>';}
+        echo candidate_cards_css().'<div class="panel"><div style="overflow-x:auto"><table class="hz-cand-cards"'.hz_filter_attr(['search'=>'Search job...']).'><tr class="hz-cc-head"><th>Job</th><th>Overall score</th><th>Submitted</th><th>Action</th></tr>';
+        foreach($rows as $row){$pctRow=(float)$row['max_score']>0?rtrim(rtrim(number_format(round((float)$row['total_score']/(float)$row['max_score']*100,1),1,'.',''),'0'),'.').'%':'--'; echo '<tr><td class="hz-cc-title" data-label="Job"><strong>'.e($row['role_or_topic'] ?: 'Assessment').'</strong></td><td data-label="Overall score">'.e($pctRow).'</td><td data-label="Submitted">'.e($row['created_at'] ? date('d M Y', strtotime((string)$row['created_at'])) : '—').'</td><td class="hz-cc-action">'.render_open_report_btn((int)$row['id'], $candRepIcons['view'], 'icon-action-btn', true, 'View Report').'</td></tr>';}
         if(!$rows)echo '<tr><td colspan="4" class="muted">No reports found.</td></tr>';
         echo '</table></div></div>';
     } elseif ($role === 'admin') {
@@ -12957,8 +15110,9 @@ JS;
         $execRepIcons = jd_assigned_meta_icons();
         $ivAdm = load_report_interviews($db, array_column($rows, 'id'));
         $ivAdmAny = false;
+        ob_start(); // PERF-06: paged by hz_paged_table()
         echo '<div class="panel"><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search candidate, job, client or owner...','cols'=>[['col'=>'Job Role','mode'=>'text'],'Client',['col'=>'Owner','mode'=>'text'],'Owner role','Status']]).'><tr><th>Candidate</th><th>Job Role</th><th>Client</th><th>Owner</th><th>Owner role</th><th>Score</th><th>Max</th><th>Job match</th><th>Status</th><th>Interviews</th><th>Created</th><th>Action</th></tr>';
-        foreach($rows as $row){$selBadge = !empty($row['is_selected']) ? '<span class="badge" style="background:#ecfdf5!important;color:#065f46!important">Selected</span>' : '<span class="badge" style="background:#f1f5f9!important;color:#475569!important">Unselected</span>'; $selBadge = report_pipeline_status_badge($row); echo '<tr><td><strong>'.e($row['candidate_name'] ?: 'Candidate').'</strong></td><td>'.e(trim((string)($row['job_role_title'] ?? '')) ?: '—').'</td><td>'.e(trim((string)($row['job_client_name'] ?? '')) ?: jd_default_client_name()).'</td><td>'.e($row['owner_name'] ?: $row['owner_email'] ?: '—').'</td><td><span class="badge">'.e(role_display_label((string)($row['owner_role'] ?? ''))).'</span></td><td>'.e((string)$row['total_score']).'</td><td>'.e((string)$row['max_score']).'</td><td>'.e((string)$row['job_knowledge_match']).'%</td><td>'.$selBadge.'</td><td>'.(function () use ($row, $ivAdm, &$ivAdmAny): string { $lvls = $ivAdm[(int)$row['id']] ?? []; if (!$lvls) return '<span class="muted small">&mdash;</span>'; $why = ''; $rmLv = interview_removable_level($lvls, $row, $why); $out = render_interview_progress($lvls, (string)($row['offer_status'] ?? '')); if ($rmLv !== '') { $ivAdmAny = true; $out .= '<button type="button" class="secondary btn-sm" style="margin-top:6px" onclick="openRemoveLevel('.(int)$row['id'].', '.e(json_encode($rmLv)).', '.e(json_encode((string)($row['candidate_name'] ?: 'Candidate'))).', '.e(json_encode((string)$lvls[$rmLv]['status'])).')">Remove '.$rmLv.'</button>'; } return $out; })().'</td><td style="white-space:nowrap">'.e($row['created_at'] ? date('d M Y', strtotime((string)$row['created_at'])) : '—').'</td><td>'.render_open_report_btn((int)$row['id'], $execRepIcons['view'], 'icon-action-btn', true, 'View Evaluation Report').'</td></tr>';}
+        foreach($rows as $row){$selBadge = !empty($row['is_selected']) ? '<span class="badge" style="background:#ecfdf5!important;color:#065f46!important">Selected</span>' : '<span class="badge" style="background:#f1f5f9!important;color:#475569!important">Unselected</span>'; $selBadge = report_pipeline_status_badge($row) . fixf_reopen_note($row); echo '<tr><td><strong>'.e($row['candidate_name'] ?: 'Candidate').'</strong>'.(!empty($row['submitted_late']) ? ' <span class="badge" style="background:#fef3c7!important;color:#92400e!important">Submitted late</span>' : '').'</td><td>'.e(trim((string)($row['job_role_title'] ?? '')) ?: '—').'</td><td>'.e(trim((string)($row['job_client_name'] ?? '')) ?: jd_default_client_name()).'</td><td>'.e($row['owner_name'] ?: $row['owner_email'] ?: '—').'</td><td><span class="badge">'.e(role_display_label((string)($row['owner_role'] ?? ''))).'</span></td><td>'.e((string)$row['total_score']).'</td><td>'.e((string)$row['max_score']).'</td><td>'.e((string)$row['job_knowledge_match']).'%</td><td>'.$selBadge.'</td><td>'.(function () use ($row, $ivAdm, &$ivAdmAny): string { $lvls = $ivAdm[(int)$row['id']] ?? []; if (!$lvls) return '<span class="muted small">&mdash;</span>'; $why = ''; $rmLv = interview_removable_level($lvls, $row, $why); $out = render_interview_progress($lvls, (string)($row['offer_status'] ?? '')); if ($rmLv !== '') { $ivAdmAny = true; $out .= '<button type="button" class="secondary btn-sm" style="margin-top:6px" onclick="openRemoveLevel('.(int)$row['id'].', '.e(json_encode($rmLv)).', '.e(json_encode((string)($row['candidate_name'] ?: 'Candidate'))).', '.e(json_encode((string)$lvls[$rmLv]['status'])).')">Remove '.$rmLv.'</button>'; } return $out; })().'</td><td style="white-space:nowrap">'.e($row['created_at'] ? date('d M Y', strtotime((string)$row['created_at'])) : '—').'</td><td>'.render_open_report_btn((int)$row['id'], $execRepIcons['view'], 'icon-action-btn', true, 'View Evaluation Report').'</td></tr>';}
         if ($ivAdmAny) {
             echo '<style>.hz-iv-progress{display:flex;flex-wrap:wrap;gap:4px;margin-top:2px}.hz-iv-chip{display:inline-flex;align-items:center;gap:4px;font-size:11px;line-height:1;padding:4px 7px;border-radius:999px;border:1px solid;white-space:nowrap}.hz-iv-chip b{font-weight:700}</style>';
             echo '<div id="removeLevelModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="rmLvTitle" onclick="if(event.target===this)this.classList.remove(\'open\')"><div class="modal-dialog" style="width:min(520px,100%)"><form method="post" style="margin:0"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="admin-remove-interview-level"><input type="hidden" name="report_id" id="rmLvReport"><input type="hidden" name="level" id="rmLvLevel">'
@@ -12969,6 +15123,7 @@ JS;
         }
         if(!$rows)echo '<tr><td colspan="12" class="muted">No reports found.</td></tr>';
         echo '</table></div></div>';
+        echo hz_paged_table((string)ob_get_clean(), 'rep');
     } else {
         $uidRep = (int)current_user()['id'];
         $stmt=$db->prepare('SELECT DISTINCT r.*, j.role_or_topic, j.client_name, ofb.overall_status AS feedback_overall_status FROM candidate_evaluation_reports r JOIN assessment_generations a ON a.id=r.assessment_generation_id JOIN jd_uploads j ON j.id=a.source_material_id LEFT JOIN assessment_invitations i ON i.evaluation_report_id=r.id LEFT JOIN candidate_resumes cr ON cr.id=i.candidate_resume_id LEFT JOIN jd_assignments ja ON ja.source_material_id=j.id LEFT JOIN onboarding_feedback ofb ON ofb.id = (SELECT MAX(ofb2.id) FROM onboarding_feedback ofb2 WHERE ofb2.evaluation_report_id=r.id) WHERE j.user_id=? OR i.invited_by_user_id=? OR cr.uploaded_by_user_id=? OR ja.assigned_to_user_id=? ORDER BY r.id DESC');
@@ -12980,17 +15135,19 @@ JS;
         $ivModalData = [];
         $ivIcon = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><path d="M8 15h2v2H8z"/></svg>';
         if ($isAmViewer) {
-            $awaitingDecCnt = count(array_filter($rows, static fn(array $r): bool => !empty($r['is_selected']) && empty($r['is_onboarded']) && !in_array(strtolower(trim((string)($r['onboarding_decision'] ?? ''))), ['onboarded', 'rejected'], true)));
+            $awaitingDecCnt = count(array_filter($rows, 'report_awaiting_am_decision'));
             render_am_hero3('Evaluation Reports', 'Review candidate evaluation reports and record the onboarding decision.', [
                 ['icon' => 'reports', 'text' => count($rows) . ' evaluation report' . (count($rows) === 1 ? '' : 's')],
                 ['icon' => 'check', 'text' => $awaitingDecCnt . ' awaiting your decision'],
             ], '', true);
             flash();
             echo '<section class="sec3"><div class="sh"><span class="si" style="background:#ece6ff;color:#5141a8">'.am_v3_svg('reports', 20).'</span><div class="tdm sp"><h2>Candidate Evaluation Reports</h2><span class="cap">Review shortlisted candidate scores and record onboarding decisions (Mark Onboard, Hold, or Reject). For clients that require interviews (Admin &gt; Clients), record L1 and L2 first; Mark Onboarded unlocks when both are Selected, or, if L3 was added, when L3 is Selected and the offer is accepted.</span></div><div class="row" style="gap:10px"><span class="badge">'.count($rows).' report(s)</span></div></div>';
+            ob_start(); // PERF-06
             echo '<div class="hz-table-wrap"><div class="tw"><table class="hz-table" aria-label="Evaluation Reports"'.hz_filter_attr(['search'=>'Search candidate or role...','cols'=>[['col'=>'Role / Position','mode'=>'text','label'=>'Job Role'],'Status','Feedback Status']]).'><thead><tr><th>Candidate</th><th>Role / Position</th><th>Score</th><th>Max</th><th>Job match</th><th>Status</th><th>Feedback Status</th><th>Created</th><th>Action</th></tr></thead><tbody>';
         } else {
             echo '<div class="panel"><div class="kpi" style="margin-bottom:12px"><div><h3 style="margin:0">Candidate Evaluation Reports</h3><p class="muted small" style="margin:4px 0 0">Select candidate checkbox(es) and click <strong>Mark as Selected</strong> to shortlist them for Account Manager onboarding review.</p></div><div class="table-actions"><span class="badge">'.count($rows).' report(s)</span><form method="post" id="markSelectedReportsForm" novalidate style="margin:0;display:inline-flex;align-items:center;gap:8px"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="mark-reports-selected"><input type="hidden" name="return_to" value="reports"><button type="submit" id="markAsSelectedBtn" class="btn btn-sm">Mark as Selected</button></form></div></div>';
             echo '<div id="reportsSelectError" class="field-error" style="margin:0 0 10px"></div>';
+            ob_start(); // PERF-06
             echo '<div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search candidate or role...','cols'=>[['col'=>'Role / Position','mode'=>'text','label'=>'Job Role'],'Status']]).'><tr><th style="width:44px;text-align:center"><input type="checkbox" id="reportsSelectAllCb" aria-label="Select all candidate reports" style="width:auto;margin:0;accent-color:var(--hz-teal);cursor:pointer"></th><th>Candidate</th><th>Role / Position</th><th>Score</th><th>Max</th><th>Job match</th><th>Status</th><th>Created</th><th>Action</th></tr>';
         }
         foreach($rows as $row){
@@ -13001,6 +15158,7 @@ JS;
             $ivNeeded = client_requires_interviews($row['client_name'] ?? '');
             $ivLevels = $ivByReport[$repIdRow] ?? [];
             $ivProgress = ($isAmViewer && $ivNeeded && !$isOnbRep && ($ivLevels || $isSelRow)) ? render_interview_progress($ivLevels, $row['offer_status'] ?? '') : '';
+            $ivProgress .= $isAmViewer ? fixf_reopen_note($row, false) : '';
             echo '<tr>';
             if (!$isAmViewer) {
                 echo '<td style="text-align:center"><input type="checkbox" class="report-select-cb" form="markSelectedReportsForm" name="report_ids[]" value="'.$repIdRow.'" aria-label="Select '.e($row['candidate_name'] ?: 'Candidate').'" style="width:auto;margin:0;accent-color:var(--hz-teal);cursor:pointer"></td>';
@@ -13028,11 +15186,11 @@ JS;
                 if ($isAmViewer && $ivNeeded) {
                     $ivModalData[$repIdRow] = ['candidate' => (string)($row['candidate_name'] ?: 'Candidate'), 'role' => (string)($row['role_or_topic'] ?? ''), 'client' => (string)($row['client_name'] ?? ''), 'levels' => (object)$ivLevels, 'offer' => (string)($row['offer_status'] ?? '')];
                     $ivCanOnb = interview_onboard_allowed($ivLevels, $row['offer_status'] ?? '');
-                    echo '<td><form method="post" style="margin:0;display:flex;gap:6px;flex-wrap:nowrap;align-items:center"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="am-onboarding-decision"><input type="hidden" name="report_id" value="'.$repIdRow.'"><input type="hidden" name="return_to" value="reports"><span class="badge" style="background:#ecfdf5!important;color:#065f46!important">Selected</span><button type="button" class="icon-action-btn" title="Schedule Interview" aria-label="Schedule Interview" onclick="openInterviewModal('.$repIdRow.')">'.$ivIcon.'</button>'.($ivCanOnb ? '<button type="submit" name="decision" value="onboard" class="icon-action-btn" title="Mark Onboarded" aria-label="Mark Onboarded">'.$repIcons['onboard'].'</button>' : '').'<button type="submit" name="decision" value="hold" class="icon-action-btn" title="Hold" aria-label="Hold">'.$repIcons['hold'].'</button><button type="submit" name="decision" value="reject" class="icon-action-btn icon-danger" title="Reject" aria-label="Reject">'.$repIcons['close_role'].'</button></form>'.$ivProgress.'</td>';
+                    echo '<td><form method="post" style="margin:0;display:flex;gap:6px;flex-wrap:nowrap;align-items:center"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="am-onboarding-decision"><input type="hidden" name="report_id" value="'.$repIdRow.'"><input type="hidden" name="return_to" value="reports"><span class="badge" style="background:#ecfdf5!important;color:#065f46!important">'.(!empty($row['reopened_at']) ? 'Reopened' : 'Selected').'</span><button type="button" class="icon-action-btn" title="Schedule Interview" aria-label="Schedule Interview" onclick="openInterviewModal('.$repIdRow.')">'.$ivIcon.'</button>'.($ivCanOnb ? '<button type="submit" name="decision" value="onboard" class="icon-action-btn" title="Mark Onboarded" aria-label="Mark Onboarded">'.$repIcons['onboard'].'</button>' : '').'<button type="submit" name="decision" value="hold" class="icon-action-btn" title="Hold" aria-label="Hold">'.$repIcons['hold'].'</button><button type="submit" name="decision" value="reject" class="icon-action-btn icon-danger" title="Reject" aria-label="Reject">'.$repIcons['close_role'].'</button></form>'.$ivProgress.'</td>';
                 } elseif ($isAmViewer) {
-                    echo '<td><form method="post" style="margin:0;display:flex;gap:6px;flex-wrap:nowrap;align-items:center"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="am-onboarding-decision"><input type="hidden" name="report_id" value="'.$repIdRow.'"><input type="hidden" name="return_to" value="reports"><span class="badge" style="background:#ecfdf5!important;color:#065f46!important">Selected</span><button type="submit" name="decision" value="onboard" class="icon-action-btn" title="Mark Onboard" aria-label="Mark Onboard">'.$repIcons['onboard'].'</button><button type="submit" name="decision" value="hold" class="icon-action-btn" title="Hold" aria-label="Hold">'.$repIcons['hold'].'</button><button type="submit" name="decision" value="reject" class="icon-action-btn icon-danger" title="Reject" aria-label="Reject">'.$repIcons['close_role'].'</button></form></td>';
+                    echo '<td><form method="post" style="margin:0;display:flex;gap:6px;flex-wrap:nowrap;align-items:center"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="am-onboarding-decision"><input type="hidden" name="report_id" value="'.$repIdRow.'"><input type="hidden" name="return_to" value="reports"><span class="badge" style="background:#ecfdf5!important;color:#065f46!important">'.(!empty($row['reopened_at']) ? 'Reopened' : 'Selected').'</span><button type="submit" name="decision" value="onboard" class="icon-action-btn" title="Mark Onboard" aria-label="Mark Onboard">'.$repIcons['onboard'].'</button><button type="submit" name="decision" value="hold" class="icon-action-btn" title="Hold" aria-label="Hold">'.$repIcons['hold'].'</button><button type="submit" name="decision" value="reject" class="icon-action-btn icon-danger" title="Reject" aria-label="Reject">'.$repIcons['close_role'].'</button></form></td>';
                 } else {
-                    echo '<td><span class="badge" style="background:#ecfdf5!important;color:#065f46!important">Selected</span></td>';
+                    echo '<td><span class="badge" style="background:#ecfdf5!important;color:#065f46!important">Selected</span>'.fixf_reopen_note($row).'</td>';
                 }
             } else {
                 echo '<td><span class="badge" style="background:#f1f5f9!important;color:#475569!important">Unselected</span></td>';
@@ -13056,6 +15214,7 @@ JS;
         }
         if(!$rows)echo '<tr><td colspan="9" class="muted">No reports found.</td></tr>';
         echo $isAmViewer ? '</tbody></table></div></div>' : '</table></div>';
+        echo hz_paged_table((string)ob_get_clean(), 'rep');
         if ($isAmViewer && $ivModalData) {
             render_interview_modal($ivModalData);
         }
@@ -13102,8 +15261,9 @@ JS;
         echo '<div class="panel" style="margin-top:0"><div class="report-brand-bar"><img class="brand-logo-color" src="assets/hirenza-logo-color.svg" alt="Hirenza — Where Talent Meets Intelligence." style="max-width:168px"><span class="muted small">Assessment Result</span></div>';
         echo render_candidate_completion_summary($row);
     } else {
+    echo fixf_report_closed_note($row);
     if (!empty($row['submitted_late'])) echo '<p style="margin:0 0 10px"><span class="badge" style="background:#fef3c7!important;color:#92400e!important">Submitted late</span> <span class="muted small">The answers arrived after the time limit plus 2 minutes grace.</span></p>';
-    echo '<div class="panel" style="margin-top:0"><div class="report-brand-bar"><img class="brand-logo-color" src="assets/hirenza-logo-color.svg" alt="Hirenza — Where Talent Meets Intelligence." style="max-width:168px"><span class="muted small">Candidate Assessment &amp; Evaluation Report</span></div><h3>Question Breakdown &amp; AI Feedback</h3>';
+    echo '<div class="panel" style="margin-top:0"><div class="report-brand-bar"><img class="brand-logo-color" src="assets/hirenza-logo-color.svg" alt="Hirenza — Where Talent Meets Intelligence." style="max-width:168px"><span class="muted small">Candidate Assessment &amp; Evaluation Report</span></div>'.render_report_summary_header($db, $row).'<h3>Question Breakdown &amp; AI Feedback</h3>';
     echo render_question_breakdown_html($genQuestions, $answers, $evaluations);
     }
     echo '</div>';
@@ -13525,11 +15685,12 @@ JS;
         }
         return $h;
     };
-    echo '<section class="sec3"><div class="sh"><span class="si" style="background:#ece6ff;color:#5141a8">' . am_v3_svg('plus', 20) . '</span><div class="tdm sp"><h2>Add staff user</h2><span class="cap">Staff accounts are created here only. A temporary password is emailed and must be changed at first sign-in.</span></div></div>';
+    echo '<section class="sec3"><div class="sh"><span class="si" style="background:#ece6ff;color:#5141a8">' . am_v3_svg('plus', 20) . '</span><div class="tdm sp"><h2>Add staff user</h2><span class="cap">Staff accounts are created here only. A temporary password is emailed (or shown to you once if the email cannot be sent) and must be changed at first sign-in.</span></div></div>';
     echo '<form method="post" class="panel" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;align-items:end"><input type="hidden" name="_csrf" value="' . $csrf . '"><input type="hidden" name="_action" value="admin-user-create">';
     echo '<label>Full name *<input name="full_name" required maxlength="150"></label><label>Email *<input type="email" name="email" required maxlength="190"></label><label>Organization<input name="organization_name" maxlength="150" value="' . e((string)(current_user()['organization_name'] ?? '')) . '"></label>';
     echo '<label>Role *<select name="role" required>' . $roleOpts('recruiter') . '</select></label><button type="submit" class="btn">Create user</button></form></section>';
     echo '<section class="sec3"><div class="sh"><span class="si" style="background:#ece6ff;color:#5141a8">' . am_v3_svg('users', 20) . '</span><div class="tdm sp"><h2>Users</h2><span class="cap">Deactivate instead of deleting, so past evaluations keep their history. You cannot change your own role or status, and the last active Admin is protected.</span></div></div>';
+    ob_start(); // PERF-06
     echo '<div class="tw"><table class="hz-table"' . hz_filter_attr(['search' => 'Search name, email or organization...', 'cols' => ['Role', 'Status']]) . '><thead><tr><th>Name</th><th>Email</th><th>Organization</th><th>Role</th><th>Status</th><th>Last sign-in</th><th>Actions</th></tr></thead><tbody>';
     foreach ($users as $u) {
         $uid = (int)$u['id'];
@@ -13538,23 +15699,28 @@ JS;
         $active = (int)$u['is_active'] === 1;
         $status = $active ? ((int)$u['must_reset_password'] === 1 ? 'Active (temporary password)' : 'Active') : 'Inactive';
         $tone = $active ? 'background:#ecfdf5!important;color:#065f46!important' : 'background:#f1f5f9!important;color:#475569!important';
-        echo '<tr><td><strong>' . e((string)($u['full_name'] ?: '—')) . '</strong>' . ($isMe ? ' <span class="muted small">(you)</span>' : '') . '</td><td style="white-space:nowrap">' . e((string)$u['email']) . '</td><td>' . e((string)($u['organization_name'] ?? '—')) . '</td>';
+        echo '<tr><td><strong>' . e((string)($u['full_name'] ?: '—')) . '</strong>' . ($isMe ? ' <span class="muted small">(you)</span>' : '') . '</td><td style="overflow-wrap:anywhere;min-width:170px">' . e((string)$u['email']) . '</td><td>' . e((string)($u['organization_name'] ?? '—')) . '</td>';
         echo '<td data-filter-value="' . e($roleLabels[(string)$u['role']] ?? (string)$u['role']) . '">';
         if ($isMe || $isCand) {
             echo e($roleLabels[(string)$u['role']] ?? (string)$u['role']);
         } else {
-            echo '<form method="post" style="margin:0;display:flex;gap:6px;align-items:center"><input type="hidden" name="_csrf" value="' . $csrf . '"><input type="hidden" name="_action" value="admin-user-role"><input type="hidden" name="user_id" value="' . $uid . '"><select name="role" style="margin:0;min-width:150px" aria-label="Role">' . $roleOpts((string)$u['role']) . '</select><button type="submit" class="secondary btn-sm">Save</button></form>';
+            echo '<form method="post" style="margin:0;display:flex;gap:6px;align-items:center;flex-wrap:wrap" onsubmit="return hzfRoleConfirm(this, ' . e(json_encode((string)($u['full_name'] ?: $u['email']))) . ', ' . e(json_encode($roleLabels[(string)$u['role']] ?? (string)$u['role'])) . ')"><input type="hidden" name="_csrf" value="' . $csrf . '"><input type="hidden" name="_action" value="admin-user-role"><input type="hidden" name="user_id" value="' . $uid . '"><select name="role" style="margin:0;min-width:150px" aria-label="Role">' . $roleOpts((string)$u['role']) . '</select><button type="submit" class="secondary btn-sm">Save</button></form>';
         }
-        echo '</td><td><span class="badge" style="' . $tone . '">' . e($status) . '</span></td><td style="white-space:nowrap">' . e($u['last_login_at'] ? date('d M Y, h:i A', strtotime((string)$u['last_login_at'])) : 'Never') . '</td><td style="white-space:nowrap">';
+        echo '</td><td><span class="badge" style="' . $tone . '">' . e($status) . '</span></td><td>' . e($u['last_login_at'] ? date('d M Y, h:i A', strtotime((string)$u['last_login_at'])) : 'Never') . '</td><td style="min-width:200px"><div style="display:flex;flex-wrap:wrap;gap:6px">';
         if (!$isMe) {
             echo '<form method="post" style="display:inline;margin:0" onsubmit="return confirm(' . e(json_encode(($active ? 'Deactivate ' : 'Activate ') . ((string)$u['full_name'] ?: 'this user') . '?')) . ')"><input type="hidden" name="_csrf" value="' . $csrf . '"><input type="hidden" name="_action" value="admin-user-active"><input type="hidden" name="user_id" value="' . $uid . '"><input type="hidden" name="active" value="' . ($active ? '0' : '1') . '"><button type="submit" class="secondary btn-sm">' . ($active ? 'Deactivate' : 'Activate') . '</button></form> ';
         }
         if ($active) {
-            echo '<form method="post" style="display:inline;margin:0" onsubmit="return confirm(' . e(json_encode('Reset the password for ' . ((string)$u['full_name'] ?: 'this user') . '? A temporary password will be emailed.')) . ')"><input type="hidden" name="_csrf" value="' . $csrf . '"><input type="hidden" name="_action" value="admin-user-reset-password"><input type="hidden" name="user_id" value="' . $uid . '"><button type="submit" class="secondary btn-sm">Reset password</button></form>';
+            echo '<form method="post" style="display:inline;margin:0" onsubmit="return confirm(' . e(json_encode('Reset the password for ' . ((string)$u['full_name'] ?: 'this user') . '? A temporary password will be emailed (or shown to you once if the email cannot be sent) and their open sessions end.')) . ')"><input type="hidden" name="_csrf" value="' . $csrf . '"><input type="hidden" name="_action" value="admin-user-reset-password"><input type="hidden" name="user_id" value="' . $uid . '"><button type="submit" class="secondary btn-sm">Reset password</button></form>';
         }
-        echo '</td></tr>';
+        echo '</div></td></tr>';
     }
-    echo '</tbody></table></div></section>';
+    echo '</tbody></table></div>';
+    echo hz_paged_table((string)ob_get_clean(), 'um');
+    echo '</section>';
+    // ADM-04: the Users table scrolls inside its card (Actions stay reachable); role changes are confirmed.
+    echo '<style>.sec3 .tw{overflow-x:auto;max-width:100%}</style>';
+    echo '<script>function hzfRoleConfirm(f,name,oldLbl){var s=f.querySelector("select[name=role]");if(!s)return true;var nw=s.options[s.selectedIndex].text;if(nw===oldLbl){alert(name+" already has the role "+oldLbl+".");return false;}var msg="Change "+name+" from "+oldLbl+" to "+nw+"?";if(/admin/i.test(nw)&&!/admin/i.test(oldLbl))msg+="\n\nWarning: this gives "+name+" full Admin rights (all organisations, users and settings).";else if(/admin/i.test(oldLbl)&&!/admin/i.test(nw))msg+="\n\nWarning: this removes Admin rights from "+name+".";return confirm(msg);}</script>';
     layout_end();
 } elseif ($action === 'client-master') {
     if (!role_allows(['admin'])) { http_response_code(403); layout_start('Access denied', $action); echo '<p>Only Admins can manage clients.</p>'; layout_end(); exit; }
@@ -13574,56 +15740,185 @@ JS;
         $req = (int)$c['interviews_required'] === 1;
         $act = (int)$c['is_active'] === 1;
         $ntf = (int)($c['notify_candidates'] ?? 1) === 1;
-        $btn = static fn(string $field, int $val, string $label): string => '<form method="post" style="display:inline;margin:0"><input type="hidden" name="_csrf" value="' . $csrf . '"><input type="hidden" name="_action" value="admin-client-update"><input type="hidden" name="client_id" value="' . $cid . '"><input type="hidden" name="field" value="' . $field . '"><input type="hidden" name="value" value="' . $val . '"><button type="submit" class="secondary btn-sm">' . $label . '</button></form> ';
+        $fxOpenJobsSt = $db->prepare("SELECT COUNT(*) FROM jd_uploads WHERE client_name=? AND COALESCE(NULLIF(job_status,''),'Open')='Open'");
+        $fxOpenJobsSt->execute([(string)$c['name']]);
+        $fxOpenJobs = (int)$fxOpenJobsSt->fetchColumn();
+        $fxJobsTxt = $fxOpenJobs . ' open job' . ($fxOpenJobs === 1 ? '' : 's') . ' use' . ($fxOpenJobs === 1 ? 's' : '') . ' this client.';
+        $fxAsk = [
+            'interviews_required' => $req ? "Turn OFF client interviews for {$c['name']}? Account Managers can then mark Selected candidates Onboarded without L1/L2/L3 interviews. {$fxJobsTxt}" : "Turn ON client interviews for {$c['name']}? Onboarding then needs L1 and L2 Selected (and L3 with an accepted offer when L3 is added). {$fxJobsTxt}",
+            'notify_candidates' => $ntf ? "Stop emailing candidates of {$c['name']} about interviews? Account Managers must then tell candidates about scheduled, rescheduled and cancelled interviews themselves. {$fxJobsTxt}" : "Email candidates of {$c['name']} when an interview is Scheduled, Rescheduled or Cancelled? {$fxJobsTxt}",
+            'is_active' => $act ? "Deactivate {$c['name']}? It can no longer be chosen for new job roles; existing job roles keep it. {$fxJobsTxt}" : "Activate {$c['name']}? It can be chosen for new job roles again.",
+        ];
+        $btn = static fn(string $field, int $val, string $label): string => '<form method="post" style="display:inline;margin:0" onsubmit="return confirm(' . e(json_encode($fxAsk[$field] ?? 'Change this setting?')) . ')"><input type="hidden" name="_csrf" value="' . $csrf . '"><input type="hidden" name="_action" value="admin-client-update"><input type="hidden" name="client_id" value="' . $cid . '"><input type="hidden" name="field" value="' . $field . '"><input type="hidden" name="value" value="' . $val . '"><button type="submit" class="secondary btn-sm">' . $label . '</button></form> ';
         echo '<tr><td><strong>' . e((string)$c['name']) . '</strong>' . (strcasecmp((string)$c['name'], jd_default_client_name()) === 0 ? ' <span class="muted small">(default)</span>' : '') . '</td>';
         echo '<td><span class="badge" style="' . ($req ? 'background:#eaf2ff!important;color:#1d4ed8!important' : 'background:#f1f5f9!important;color:#475569!important') . '">' . ($req ? 'Yes' : 'No') . '</span></td>';
         echo '<td><span class="badge" style="' . ($ntf ? 'background:#eaf2ff!important;color:#1d4ed8!important' : 'background:#f1f5f9!important;color:#475569!important') . '">' . ($ntf ? 'Yes' : 'No') . '</span></td>';
         echo '<td><span class="badge" style="' . ($act ? 'background:#ecfdf5!important;color:#065f46!important' : 'background:#f1f5f9!important;color:#475569!important') . '">' . ($act ? 'Active' : 'Inactive') . '</span></td>';
-        echo '<td>' . ($jobCounts[strtolower((string)$c['name'])] ?? 0) . '</td><td style="white-space:nowrap">' . $btn('interviews_required', $req ? 0 : 1, $req ? 'Set interviews: No' : 'Set interviews: Yes') . $btn('notify_candidates', $ntf ? 0 : 1, $ntf ? 'Email candidates: No' : 'Email candidates: Yes') . $btn('is_active', $act ? 0 : 1, $act ? 'Deactivate' : 'Activate') . '</td></tr>';
+        echo '<td>' . ($jobCounts[strtolower((string)$c['name'])] ?? 0) . '</td><td><div style="display:flex;flex-wrap:wrap;gap:6px;min-width:220px">' . $btn('interviews_required', $req ? 0 : 1, 'Interviews required: ' . ($req ? 'Yes &middot; turn off' : 'No &middot; turn on')) . $btn('notify_candidates', $ntf ? 0 : 1, 'Email candidates: ' . ($ntf ? 'Yes &middot; turn off' : 'No &middot; turn on')) . $btn('is_active', $act ? 0 : 1, $act ? 'Active &middot; deactivate' : 'Inactive &middot; activate') . '</div></td></tr>';
     }
     echo '</tbody></table></div></section>';
     layout_end();
 } elseif ($action === 'audit-log') {
     if (!role_allows(['admin'])) { http_response_code(403); layout_start('Access denied', $action); echo '<p>Only Admins can view the audit log.</p>'; layout_end(); exit; }
+    // ADM-09: server-side filters (actor, action, entity, date range, text), 50 rows per page, CSV export of the filtered rows.
+    $alF = audit_log_filters($_GET);
+    [$alWhere, $alParams] = audit_log_where_sql($alF);
+    $alFrom = 'FROM audit_log l LEFT JOIN users u ON u.id=l.actor_user_id';
+    $alTargetSql = "CASE l.entity_type WHEN 'user' THEN tu.full_name WHEN 'evaluation_report' THEN CONCAT_WS(' – ', NULLIF(TRIM(tr.candidate_name),''), NULLIF(TRIM(trj.role_or_topic),'')) WHEN 'candidate_resume' THEN CONCAT_WS(' – ', NULLIF(TRIM(tcr.candidate_name),''), NULLIF(TRIM(tcj.role_or_topic),'')) WHEN 'client' THEN tc.name ELSE NULL END AS target_name";
+    $alTargetJoins = "LEFT JOIN users tu ON l.entity_type='user' AND tu.id=l.entity_id LEFT JOIN candidate_evaluation_reports tr ON l.entity_type='evaluation_report' AND tr.id=l.entity_id LEFT JOIN assessment_generations trg ON trg.id=tr.assessment_generation_id LEFT JOIN jd_uploads trj ON trj.id=trg.source_material_id LEFT JOIN candidate_resumes tcr ON l.entity_type='candidate_resume' AND tcr.id=l.entity_id LEFT JOIN jd_uploads tcj ON tcj.id=tcr.source_material_id LEFT JOIN clients tc ON l.entity_type='client' AND tc.id=l.entity_id";
+    $roleLabels = role_master_labels();
+    $alActorTxt = static function (array $r) use ($roleLabels): string {
+        return $r['actor_user_id'] ? (($r['actor_name'] ?: 'User #' . (int)$r['actor_user_id']) . ' (' . ($roleLabels[(string)$r['actor_role']] ?? (string)$r['actor_role']) . ')') : 'System';
+    };
+    $alTargetTxt = static function (array $r): string {
+        $dj = json_decode((string)($r['details'] ?? ''), true);
+        return trim((string)($r['target_name'] ?? '')) ?: (is_array($dj) ? trim((string)($dj['target'] ?? '')) : '');
+    };
+    if (($_GET['export'] ?? '') === 'csv') {
+        $exSt = $db->prepare("SELECT l.*, u.full_name AS actor_name, {$alTargetSql} {$alFrom} {$alTargetJoins}{$alWhere} ORDER BY l.id DESC LIMIT 50000");
+        $exSt->execute($alParams);
+        $exRows = $exSt->fetchAll();
+        $alFilterLog = array_filter(['actor' => $alF['actor'] ?: null, 'action' => $alF['act'], 'entity' => $alF['entity'], 'from' => $alF['from'], 'to' => $alF['to'], 'search' => $alF['q']], static fn($v): bool => $v !== null && $v !== '');
+        record_audit('audit_log_exported', 'audit_log', null, ['rows' => count($exRows), 'filters' => $alFilterLog ?: 'none']);
+        while (ob_get_level() > 0) ob_end_clean();
+        header('Content-Type: text/csv; charset=UTF-8');
+        header('Content-Disposition: attachment; filename="hirenza-audit-log-' . date('Ymd-His') . '.csv"');
+        header('Cache-Control: no-store');
+        $csvCell = static fn(string $v): string => preg_match('/^[=+\-@\t\r]/', $v) ? "'" . $v : $v;
+        $out = fopen('php://output', 'w');
+        fwrite($out, "\xEF\xBB\xBF");
+        fputcsv($out, ['When', 'Actor', 'Action', 'Entity', 'Entity ID', 'Target', 'Details', 'IP address']);
+        foreach ($exRows as $r) {
+            fputcsv($out, array_map($csvCell, [(string)$r['created_at'], $alActorTxt($r), ucwords(str_replace('_', ' ', (string)$r['action'])), ucwords(str_replace('_', ' ', (string)$r['entity_type'])), $r['entity_id'] ? (string)(int)$r['entity_id'] : '', $alTargetTxt($r), audit_details_text($r['details'] ?? null), (string)($r['ip_address'] ?? '')]));
+        }
+        fclose($out);
+        exit;
+    }
+    $alPer = 50;
+    $alCntSt = $db->prepare("SELECT COUNT(*) {$alFrom}{$alWhere}");
+    $alCntSt->execute($alParams);
+    $alTotal = (int)$alCntSt->fetchColumn();
+    $alPages = max(1, (int)ceil($alTotal / $alPer));
+    $alPage = min($alF['p'], $alPages);
+    $alSt = $db->prepare("SELECT l.*, u.full_name AS actor_name, {$alTargetSql} {$alFrom} {$alTargetJoins}{$alWhere} ORDER BY l.id DESC LIMIT {$alPer} OFFSET " . (($alPage - 1) * $alPer));
+    $alSt->execute($alParams);
+    $rows = $alSt->fetchAll();
     layout_start('Audit Log', $action);
     flash();
-    $rows = $db->query("SELECT l.*, u.full_name AS actor_name, CASE l.entity_type WHEN 'user' THEN tu.full_name WHEN 'evaluation_report' THEN CONCAT_WS(' – ', NULLIF(TRIM(tr.candidate_name),''), NULLIF(TRIM(trj.role_or_topic),'')) WHEN 'candidate_resume' THEN CONCAT_WS(' – ', NULLIF(TRIM(tcr.candidate_name),''), NULLIF(TRIM(tcj.role_or_topic),'')) WHEN 'client' THEN tc.name ELSE NULL END AS target_name FROM audit_log l LEFT JOIN users u ON u.id=l.actor_user_id LEFT JOIN users tu ON l.entity_type='user' AND tu.id=l.entity_id LEFT JOIN candidate_evaluation_reports tr ON l.entity_type='evaluation_report' AND tr.id=l.entity_id LEFT JOIN assessment_generations trg ON trg.id=tr.assessment_generation_id LEFT JOIN jd_uploads trj ON trj.id=trg.source_material_id LEFT JOIN candidate_resumes tcr ON l.entity_type='candidate_resume' AND tcr.id=l.entity_id LEFT JOIN jd_uploads tcj ON tcj.id=tcr.source_material_id LEFT JOIN clients tc ON l.entity_type='client' AND tc.id=l.entity_id ORDER BY l.id DESC LIMIT 1000")->fetchAll();
-    $roleLabels = role_master_labels();
-    echo '<section class="sec3"><div class="sh"><span class="si" style="background:#ece6ff;color:#5141a8">' . am_v3_svg('checklist', 20) . '</span><div class="tdm sp"><h2>Audit log</h2><span class="cap">Latest 1,000 entries: user and role changes, password resets, client changes, candidate closures and reopens, interview level removals, candidate interview emails, and master-data validation failures.</span></div></div>';
+    echo '<section class="sec3"><div class="sh"><span class="si" style="background:#ece6ff;color:#5141a8">' . am_v3_svg('checklist', 20) . '</span><div class="tdm sp"><h2>Audit log</h2><span class="cap">User and role changes, password resets, client and master-list changes, candidate closures and reopens, interview level removals, candidate interview emails, exports and master-data validation failures. Filter, page through or export the filtered entries.</span></div></div>';
     $lastPurge = $db->query("SELECT created_at, details FROM audit_log WHERE action='audit_log_purged' ORDER BY id DESC LIMIT 1")->fetch();
     $lpTxt = $lastPurge ? 'Last purge: ' . date('d M Y, h:i A', strtotime((string)$lastPurge['created_at'])) . ' (' . (int)(json_decode((string)$lastPurge['details'], true)['deleted'] ?? 0) . ' removed).' : 'No purge has run yet.';
     echo '<div class="panel" style="display:flex;flex-wrap:wrap;gap:12px;align-items:center;justify-content:space-between"><div class="small"><strong>Retention: ' . audit_retention_days() . ' days</strong> (setting AUDIT_RETENTION_DAYS). Older entries are removed by the scheduled job scripts/purge_audit_log.php; entries about active candidates are kept. ' . e($lpTxt) . '</div><form method="post" style="margin:0" onsubmit="return confirm(\'Remove audit entries older than ' . audit_retention_days() . ' days now?\')"><input type="hidden" name="_csrf" value="' . e(csrf_token()) . '"><input type="hidden" name="_action" value="admin-audit-purge"><button type="submit" class="secondary btn-sm">Run purge now</button></form></div>';
-    echo '<div class="tw"><table class="hz-table"' . hz_filter_attr(['search' => 'Search actor, action or details...', 'cols' => ['Action', 'Entity']]) . '><thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Entity</th><th>Details</th></tr></thead><tbody>';
+    $alActors = $db->query("SELECT DISTINCT l.actor_user_id AS id, u.full_name, u.email, u.role FROM audit_log l JOIN users u ON u.id=l.actor_user_id ORDER BY u.full_name")->fetchAll();
+    $alActions = $db->query('SELECT DISTINCT action FROM audit_log ORDER BY action')->fetchAll(PDO::FETCH_COLUMN);
+    $alEntities = $db->query('SELECT DISTINCT entity_type FROM audit_log ORDER BY entity_type')->fetchAll(PDO::FETCH_COLUMN);
+    $sel = static fn(bool $on): string => $on ? ' selected' : '';
+    echo '<form method="get" action="' . e(route_url('audit-log')) . '" class="panel" id="auditFilterForm" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:10px;align-items:end">';
+    echo '<label>Actor<select name="actor"><option value="0">All actors</option><option value="-1"' . $sel($alF['actor'] === -1) . '>System</option>';
+    foreach ($alActors as $ac) {
+        echo '<option value="' . (int)$ac['id'] . '"' . $sel($alF['actor'] === (int)$ac['id']) . '>' . e((string)($ac['full_name'] ?: $ac['email'])) . ' (' . e($roleLabels[(string)$ac['role']] ?? (string)$ac['role']) . ')</option>';
+    }
+    echo '</select></label><label>Action<select name="act"><option value="">All actions</option>';
+    foreach ($alActions as $ax) {
+        echo '<option value="' . e((string)$ax) . '"' . $sel($alF['act'] === (string)$ax) . '>' . e(ucwords(str_replace('_', ' ', (string)$ax))) . '</option>';
+    }
+    echo '</select></label><label>Entity<select name="entity"><option value="">All entities</option>';
+    foreach ($alEntities as $en) {
+        echo '<option value="' . e((string)$en) . '"' . $sel($alF['entity'] === (string)$en) . '>' . e(ucwords(str_replace('_', ' ', (string)$en))) . '</option>';
+    }
+    echo '</select></label><label>From<input type="date" name="from" value="' . e($alF['from']) . '"></label><label>To<input type="date" name="to" value="' . e($alF['to']) . '"></label>';
+    echo '<label>Search<input type="search" name="q" maxlength="100" value="' . e($alF['q']) . '" placeholder="Actor, action or details"></label>';
+    $alQuery = array_filter(['actor' => $alF['actor'] ?: null, 'act' => $alF['act'], 'entity' => $alF['entity'], 'from' => $alF['from'], 'to' => $alF['to'], 'q' => $alF['q']], static fn($v): bool => $v !== null && $v !== '');
+    echo '<div class="table-actions" style="margin-bottom:10px"><button type="submit" class="btn-sm">Apply</button><a class="hz-btn hz-btn--secondary btn-sm" href="' . e(route_url('audit-log')) . '">Reset</a><a class="hz-btn hz-btn--secondary btn-sm" id="auditExportCsv" href="' . e(route_url('audit-log', $alQuery + ['export' => 'csv'])) . '" title="Download the filtered entries as CSV (the export is recorded in the audit log)">Export CSV</a></div></form>';
+    $alFirst = $alTotal ? (($alPage - 1) * $alPer + 1) : 0;
+    $alLast = min($alTotal, $alPage * $alPer);
+    echo '<p class="muted small" id="auditCount" style="margin:0 0 8px">Showing ' . $alFirst . '–' . $alLast . ' of ' . $alTotal . ' entr' . ($alTotal === 1 ? 'y' : 'ies') . ($alQuery ? ' (filtered)' : '') . '.</p>';
+    echo '<div class="tw"><table class="hz-table"><thead><tr><th>When</th><th>Actor</th><th>Action</th><th>Entity</th><th>Details</th></tr></thead><tbody>';
     if (!$rows) {
-        echo '<tr><td colspan="5" class="muted small">No audit entries yet.</td></tr>';
+        echo '<tr><td colspan="5" class="muted small">' . ($alQuery ? 'No audit entries match these filters.' : 'No audit entries yet.') . '</td></tr>';
     }
     foreach ($rows as $r) {
-        $det = '';
-        $dj = json_decode((string)($r['details'] ?? ''), true);
-        if (is_array($dj)) {
-            $parts = [];
-            foreach ($dj as $k => $v) {
-                $parts[] = $k . ': ' . (is_array($v) ? implode(', ', array_map(static fn($kk, $vv) => is_int($kk) ? (string)$vv : "$kk=$vv", array_keys($v), array_map(static fn($x) => is_scalar($x) ? (string)$x : json_encode($x), $v))) : (string)$v);
-            }
-            $det = implode(' | ', $parts);
+        $tgtName = $alTargetTxt($r);
+        echo '<tr><td style="white-space:nowrap">' . e(date('d M Y, h:i A', strtotime((string)$r['created_at']))) . '</td><td>' . e($alActorTxt($r)) . '</td><td><span class="badge">' . e(ucwords(str_replace('_', ' ', (string)$r['action']))) . '</span></td><td>' . ($tgtName !== '' ? '<strong>' . e($tgtName) . '</strong><div class="muted small">' : '') . e(ucwords(str_replace('_', ' ', (string)$r['entity_type']))) . ($r['entity_id'] ? ' #' . (int)$r['entity_id'] : '') . ($tgtName !== '' ? '</div>' : '') . '</td><td class="small">' . e(audit_details_text($r['details'] ?? null)) . '</td></tr>';
+    }
+    echo '</tbody></table></div>';
+    if ($alPages > 1) {
+        $pgUrl = static fn(int $p): string => route_url('audit-log', $alQuery + ['p' => $p]);
+        echo '<nav class="row" aria-label="Audit log pages" id="auditPager" style="gap:6px;flex-wrap:wrap;margin-top:12px">';
+        echo $alPage > 1 ? '<a class="hz-btn hz-btn--secondary btn-sm" href="' . e($pgUrl($alPage - 1)) . '">Previous</a>' : '';
+        for ($pp = max(1, $alPage - 3); $pp <= min($alPages, $alPage + 3); $pp++) {
+            echo $pp === $alPage ? '<span class="badge" aria-current="page">' . $pp . '</span>' : '<a class="hz-btn hz-btn--secondary btn-sm" href="' . e($pgUrl($pp)) . '">' . $pp . '</a>';
         }
-        $actor = $r['actor_user_id'] ? (($r['actor_name'] ?: 'User #' . (int)$r['actor_user_id']) . ' (' . ($roleLabels[(string)$r['actor_role']] ?? (string)$r['actor_role']) . ')') : 'System';
-        // ADM-01: name of the affected user / candidate / client (current name, else the name stored when the entry was written).
-        $tgtName = trim((string)($r['target_name'] ?? '')) ?: (is_array($dj) ? trim((string)($dj['target'] ?? '')) : '');
-        echo '<tr><td style="white-space:nowrap">' . e(date('d M Y, h:i A', strtotime((string)$r['created_at']))) . '</td><td>' . e($actor) . '</td><td><span class="badge">' . e(ucwords(str_replace('_', ' ', (string)$r['action']))) . '</span></td><td data-filter-value="' . e(ucwords(str_replace('_', ' ', (string)$r['entity_type']))) . '">' . ($tgtName !== '' ? '<strong>' . e($tgtName) . '</strong><div class="muted small">' : '') . e(ucwords(str_replace('_', ' ', (string)$r['entity_type']))) . ($r['entity_id'] ? ' #' . (int)$r['entity_id'] : '') . ($tgtName !== '' ? '</div>' : '') . '</td><td class="small">' . e($det) . '</td></tr>';
+        echo $alPage < $alPages ? '<a class="hz-btn hz-btn--secondary btn-sm" href="' . e($pgUrl($alPage + 1)) . '">Next</a>' : '';
+        echo '<span class="muted small">Page ' . $alPage . ' of ' . $alPages . '</span></nav>';
+    }
+    echo '</section>';
+    layout_end();
+} elseif ($action === 'master-lists') {
+    // BA-G2: Admin page for the dropdown master lists that were only editable in the database.
+    if (!role_allows(['admin'])) { http_response_code(403); layout_start('Access denied', $action); echo '<p>Only Admins can manage master lists.</p>'; layout_end(); exit; }
+    $mlCat = master_list_catalog();
+    $mlKey = isset($mlCat[(string)($_GET['list'] ?? '')]) ? (string)$_GET['list'] : 'priority';
+    $mlCfg = $mlCat[$mlKey];
+    layout_start('Master lists', $action);
+    flash();
+    $csrf = e(csrf_token());
+    echo '<section class="sec3"><div class="sh"><span class="si" style="background:#ece6ff;color:#5141a8">' . am_v3_svg('dimensions', 20) . '</span><div class="tdm sp"><h2>Master lists</h2><span class="cap">Values offered in Hirenza dropdowns. Add, rename, deactivate or reactivate values; every change is written to the audit log. Renaming a value also updates the records that use it. Values in use cannot be deleted, only deactivated (deactivated values are no longer offered, existing records keep them). Clients are managed on the Clients page; interview statuses and offer outcomes drive the interview workflow and stay fixed.</span></div></div>';
+    echo '<form method="get" action="' . e(route_url('master-lists')) . '" class="panel" style="display:flex;flex-wrap:wrap;gap:12px;align-items:end"><label style="flex:1 1 280px">List<select name="list" id="masterListSelect" onchange="this.form.submit()">';
+    $grp = '';
+    foreach ($mlCat as $k => $c) {
+        if ($c['group'] !== $grp) { echo ($grp !== '' ? '</optgroup>' : '') . '<optgroup label="' . e($c['group']) . '">'; $grp = $c['group']; }
+        echo '<option value="' . e($k) . '"' . ($k === $mlKey ? ' selected' : '') . '>' . e($c['label']) . '</option>';
+    }
+    echo '</optgroup></select></label><noscript><button type="submit" class="btn-sm">Show</button></noscript></form>';
+    $hint = 'Up to ' . (int)$mlCfg['max'] . ' characters: letters, digits, currency symbols, spaces and . , &amp; - ( ) \' / + : %' . (!empty($mlCfg['days']) ? '. Must include the number of days (the SLA due date is worked out from it).' : '.');
+    echo '<form method="post" class="panel" id="masterAddForm" style="display:flex;flex-wrap:wrap;gap:12px;align-items:end"><input type="hidden" name="_csrf" value="' . $csrf . '"><input type="hidden" name="_action" value="admin-master-list"><input type="hidden" name="list" value="' . e($mlKey) . '"><input type="hidden" name="op" value="add">';
+    if ($mlKey === 'location') {
+        echo '<label style="flex:1 1 240px">Country / state *<select name="state_key" required><option value="">Choose…</option>';
+        foreach ($db->query("SELECT country, state FROM location_master WHERE state<>'' AND city='' ORDER BY sort_order, country, state")->fetchAll() as $st) {
+            echo '<option value="' . e($st['country'] . '|' . $st['state']) . '">' . e($st['country'] . ' / ' . $st['state']) . '</option>';
+        }
+        echo '</select></label>';
+    }
+    echo '<label style="flex:1 1 260px">New value for ' . e($mlCfg['label']) . ' *<input name="value" required maxlength="' . (int)$mlCfg['max'] . '"><span class="muted small">' . $hint . '</span></label><button type="submit" class="btn">Add value</button></form>';
+    if ($mlKey === 'location') {
+        $vals = $db->query("SELECT id, country, state, city AS value, is_active FROM location_master WHERE city<>'' ORDER BY is_active DESC, country, state, city")->fetchAll();
+    } else {
+        $vs = $db->prepare('SELECT id, value, is_active FROM jd_parameters_data WHERE category=? ORDER BY is_active DESC, sort_order, id');
+        $vs->execute([$mlKey]);
+        $vals = $vs->fetchAll();
+    }
+    echo '<div class="tw"><table class="hz-table" id="masterValuesTable"' . hz_filter_attr(['search' => 'Search values...', 'cols' => ['Status']]) . '><thead><tr><th>Value</th>' . ($mlKey === 'location' ? '<th>State / country</th>' : '') . '<th>Status</th><th>In use</th><th>Rename</th><th>Actions</th></tr></thead><tbody>';
+    if (!$vals) echo '<tr><td colspan="6" class="muted small">No values yet.</td></tr>';
+    foreach ($vals as $v) {
+        $vid = (int)$v['id'];
+        $act = (int)$v['is_active'] === 1;
+        $used = $mlKey === 'location' ? master_city_usage($db, ['country' => $v['country'], 'state' => $v['state'], 'city' => $v['value']]) : master_value_usage($db, $mlKey, (string)$v['value']);
+        $hid = '<input type="hidden" name="_csrf" value="' . $csrf . '"><input type="hidden" name="_action" value="admin-master-list"><input type="hidden" name="list" value="' . e($mlKey) . '"><input type="hidden" name="id" value="' . $vid . '">';
+        echo '<tr><td><strong>' . e((string)$v['value']) . '</strong></td>' . ($mlKey === 'location' ? '<td>' . e($v['state'] . ', ' . $v['country']) . '</td>' : '');
+        echo '<td><span class="badge" style="' . ($act ? 'background:#ecfdf5!important;color:#065f46!important' : 'background:#f1f5f9!important;color:#475569!important') . '">' . ($act ? 'Active' : 'Inactive') . '</span></td><td>' . $used . '</td>';
+        echo '<td><form method="post" style="margin:0;display:flex;gap:6px;align-items:center" onsubmit="return confirm(' . e(json_encode('Rename "' . $v['value'] . '"?' . ($used ? " {$used} record(s) using it will be updated." : ''))) . ')">' . $hid . '<input type="hidden" name="op" value="rename"><input name="value" required maxlength="' . (int)$mlCfg['max'] . '" value="' . e((string)$v['value']) . '" aria-label="New name for ' . e((string)$v['value']) . '" style="margin:0;min-width:160px"><button type="submit" class="secondary btn-sm">Rename</button></form></td>';
+        echo '<td style="white-space:nowrap"><form method="post" style="display:inline;margin:0" onsubmit="return confirm(' . e(json_encode(($act ? 'Deactivate "' : 'Reactivate "') . $v['value'] . '"?' . ($act ? ' It will no longer be offered in dropdowns.' : ''))) . ')">' . $hid . '<input type="hidden" name="op" value="toggle"><button type="submit" class="secondary btn-sm">' . ($act ? 'Deactivate' : 'Reactivate') . '</button></form> ';
+        if ($used === 0) {
+            echo '<form method="post" style="display:inline;margin:0" onsubmit="return confirm(' . e(json_encode('Delete "' . $v['value'] . '"? It is not used by any record.')) . ')">' . $hid . '<input type="hidden" name="op" value="delete"><button type="submit" class="secondary btn-sm">Delete</button></form>';
+        } else {
+            echo '<span class="muted small" title="Values in use can only be deactivated">In use</span>';
+        }
+        echo '</td></tr>';
     }
     echo '</tbody></table></div></section>';
-    layout_end();
-} elseif ($action === 'closed-candidates') {
+    layout_end();} elseif ($action === 'closed-candidates') {
     if (!role_allows(['admin', 'recruiter', 'hr'])) { http_response_code(403); layout_start('Access denied', $action); echo '<p>Only Admins and Recruiters can reopen candidates.</p>'; layout_end(); exit; }
     layout_start('Closed Candidates', $action);
+    render_fixf_confirm_kit();
     flash();
     $rows = $db->query("SELECT r.id, r.candidate_name, r.onboarding_decision, r.closed_reason, r.closed_level, r.closed_at, r.onboarded_at, cu.full_name AS closed_by_name, j.id AS source_id, j.role_or_topic, j.client_name, j.job_ref_code FROM candidate_evaluation_reports r JOIN assessment_generations a ON a.id=r.assessment_generation_id JOIN jd_uploads j ON j.id=a.source_material_id LEFT JOIN users cu ON cu.id=COALESCE(r.closed_by_user_id, r.onboarded_by_user_id) WHERE r.onboarding_decision IN ('rejected','offer_declined') ORDER BY COALESCE(r.closed_at, r.onboarded_at) DESC, r.id DESC")->fetchAll();
     if (!role_allows(['admin'])) {
         $rows = array_values(array_filter($rows, static fn(array $r): bool => user_can_access_source($db, (int)$r['source_id'])));
     }
     $csrf = e(csrf_token());
-    echo '<section class="sec3"><div class="sh"><span class="si" style="background:#fee4e2;color:#b91c1c">' . am_v3_svg('reports', 20) . '</span><div class="tdm sp"><h2>Rejected and Offer Declined candidates</h2><span class="cap">Reopening sets the candidate back to Pending so the Account Manager can continue. Every reopen is written to the audit log and the team is notified.</span></div></div>';
+    echo '<section class="sec3"><div class="sh"><span class="si" style="background:#fee4e2;color:#b91c1c">' . am_v3_svg('reports', 20) . '</span><div class="tdm sp"><h2>Rejected and Offer Declined candidates</h2><span class="cap">Reopening returns the candidate to their previous status so the Account Manager can continue. Every reopen is written to the audit log and the team is notified.</span></div></div>';
+    ob_start(); // PERF-06
     echo '<div class="tw"><table class="hz-table"' . hz_filter_attr(['search' => 'Search candidate, job or reason...', 'cols' => ['Status', 'Client']]) . '><thead><tr><th>Candidate</th><th>Job Role</th><th>Client</th><th>Status</th><th>Reason</th><th>Closed by</th><th>Closed on</th><th>Reopen</th></tr></thead><tbody>';
     if (!$rows) {
         echo '<tr><td colspan="8" class="muted small">No closed candidates.</td></tr>';
@@ -13635,23 +15930,55 @@ JS;
         echo '<td><span class="badge" style="background:#fee4e2!important;color:#b91c1c!important">' . ($isDecl ? 'Offer Declined' : 'Rejected') . '</span></td><td>' . e((string)($r['closed_reason'] ?: ($isDecl ? 'Offer declined' : 'Rejected by Account Manager'))) . '</td><td>' . e((string)($r['closed_by_name'] ?? '—')) . '</td><td style="white-space:nowrap">' . e($when ? date('d M Y', strtotime((string)$when)) : '—') . '</td>';
         echo '<td><form method="post" style="margin:0;display:flex;gap:6px;align-items:center" onsubmit="return confirm(\'Reopen this candidate?\')"><input type="hidden" name="_csrf" value="' . $csrf . '"><input type="hidden" name="_action" value="reopen-candidate"><input type="hidden" name="report_id" value="' . (int)$r['id'] . '"><input class="hz-input" name="reason" required minlength="3" maxlength="255" placeholder="Reason for reopening" style="margin:0;min-width:180px;min-height:36px" aria-label="Reason for reopening"><button type="submit" class="secondary btn-sm">Reopen</button></form></td></tr>';
     }
-    echo '</tbody></table></div></section>';
+    echo '</tbody></table></div>';
+    echo hz_paged_table((string)ob_get_clean(), 'cc');
+    echo '</section>';
+    // REC-08: candidates disqualified in recruiter screening, with Reinstate (back to the status before disqualification).
+    $fxDq = $db->query("SELECT cr.id, cr.candidate_name, cr.filename, cr.disqualified_at, cr.disq_prev_status, cr.screening_notes, du.full_name AS by_name, j.id AS source_id, j.role_or_topic, j.client_name, j.job_ref_code FROM candidate_resumes cr JOIN jd_uploads j ON j.id=cr.source_material_id LEFT JOIN users du ON du.id=cr.disqualified_by WHERE cr.screening_status='Rejected' AND cr.disqualified_at IS NOT NULL AND COALESCE(cr.is_deleted_from_match,0)=0 ORDER BY cr.disqualified_at DESC, cr.id DESC")->fetchAll();
+    if (!role_allows(['admin'])) {
+        $fxDq = array_values(array_filter($fxDq, static fn(array $r): bool => user_can_access_source($db, (int)$r['source_id'])));
+    }
+    $fxCsrf = e(csrf_token());
+    echo '<section class="sec3" id="disqualifiedCandidates"><div class="sh"><span class="si" style="background:#fee4e2;color:#b91c1c">' . am_v3_svg('reports', 20) . '</span><div class="tdm sp"><h2>Disqualified candidates</h2><span class="cap">Candidates disqualified during recruiter screening. Reinstate returns the candidate to the status before disqualification (Pending when it is not known); the reason is written to the audit log.</span></div></div>';
+    ob_start(); // PERF-06
+    echo '<div class="tw"><table class="hz-table"' . hz_filter_attr(['search' => 'Search candidate or job...']) . '><thead><tr><th>Candidate</th><th>Job Role</th><th>Client</th><th>Status</th><th>Reason</th><th>Disqualified by</th><th>Disqualified on</th><th>Reinstate</th></tr></thead><tbody>';
+    if (!$fxDq) {
+        echo '<tr><td colspan="8" class="muted small">No disqualified candidates.</td></tr>';
+    }
+    foreach ($fxDq as $r) {
+        $fxDqNote = trim((string)preg_replace('/^Disqualified in recruiter screening[^:]*:\s*/', '', (string)($r['screening_notes'] ?? '')));
+        $fxDqName = trim((string)($r['candidate_name'] ?? '')) ?: (string)($r['filename'] ?: 'Candidate');
+        echo '<tr><td><strong>' . e($fxDqName) . '</strong></td><td>' . e((string)($r['role_or_topic'] ?? '—')) . ($r['job_ref_code'] ? '<div class="muted small">' . e((string)$r['job_ref_code']) . '</div>' : '') . '</td><td>' . e((string)($r['client_name'] ?: jd_default_client_name())) . '</td>';
+        echo '<td><span class="badge" style="background:#fee4e2!important;color:#b91c1c!important">Disqualified</span></td><td>Disqualified' . ($fxDqNote !== '' ? '<div class="muted small">' . e(function_exists('mb_substr') ? mb_substr($fxDqNote, 0, 160, 'UTF-8') : substr($fxDqNote, 0, 160)) . '</div>' : '') . '</td><td>' . e((string)($r['by_name'] ?? '—')) . '</td><td style="white-space:nowrap">' . e(date('d M Y', strtotime((string)$r['disqualified_at']))) . '</td>';
+        echo '<td><form method="post" style="margin:0;display:flex;gap:6px;align-items:center" onsubmit="return confirm(' . e(json_encode('Reinstate ' . $fxDqName . ' for ' . ((string)($r['role_or_topic'] ?? '') ?: 'this job') . '? The candidate returns to ' . (trim((string)($r['disq_prev_status'] ?? '')) ?: 'Pending') . '.')) . ')"><input type="hidden" name="_csrf" value="' . $fxCsrf . '"><input type="hidden" name="_action" value="reinstate-candidate"><input type="hidden" name="resume_id" value="' . (int)$r['id'] . '"><input class="hz-input" name="reason" required minlength="5" maxlength="255" placeholder="Reason for reinstating" style="margin:0;min-width:180px;min-height:36px" aria-label="Reason for reinstating"><button type="submit" class="secondary btn-sm">Reinstate</button></form></td></tr>';
+    }
+    echo '</tbody></table></div>';
+    echo hz_paged_table((string)ob_get_clean(), 'dq');
+    echo '</section>';
     layout_end();
 } elseif ($action === 'notifications') {
     $isAmNotif = ((current_user()['role'] ?? '') === 'account_manager');
     layout_start('Notifications',$action);
     if (!$isAmNotif) flash();
-    $stmt=$db->prepare('SELECT * FROM recruiter_notifications WHERE user_id=? ORDER BY is_read ASC, id DESC');
+    // PERF-06: 50 notifications per page (unread first); totals come from the database.
+    $nfCntStmt = $db->prepare('SELECT COUNT(*) AS total, COALESCE(SUM(is_read=0),0) AS unread FROM recruiter_notifications WHERE user_id=?');
+    $nfCntStmt->execute([current_user()['id']]);
+    $nfStats = $nfCntStmt->fetch() ?: ['total' => 0, 'unread' => 0];
+    $nfTotal = (int)$nfStats['total'];
+    $nfPages = max(1, (int)ceil($nfTotal / 50));
+    $nfPage = min($nfPages, max(1, (int)($_GET['page'] ?? 1)));
+    $stmt=$db->prepare('SELECT * FROM recruiter_notifications WHERE user_id=? ORDER BY is_read ASC, id DESC LIMIT 50 OFFSET ' . (($nfPage - 1) * 50));
     $stmt->execute([current_user()['id']]);
     $rows=$stmt->fetchAll();
-    $unreadCount = count(array_filter($rows, static fn(array $n): bool => empty($n['is_read'])));
+    $unreadCount = (int)$nfStats['unread'];
+    $nfPager = hz_render_pager('page', $nfPage, $nfPages, $nfTotal, 50);
     if ($isAmNotif) {
         render_am_hero3('Notifications', 'Everything that needs your attention.', [
             ['icon' => 'bell', 'text' => $unreadCount . ' unread'],
-            ['icon' => 'check', 'text' => count($rows) . ' notification' . (count($rows) === 1 ? '' : 's')],
+            ['icon' => 'check', 'text' => $nfTotal . ' notification' . ($nfTotal === 1 ? '' : 's')],
         ], '', true);
         flash();
-        echo '<section id="amNotificationsPanel" class="sec3"><div class="sh"><span class="si" style="background:#ece6ff;color:#5141a8">'.am_v3_svg('bell', 20).'</span><div class="tdm sp"><h2>Candidate Selection Notifications</h2><span class="cap">Notifications sent when Recruiters or HR mark candidates as Selected from Evaluation Reports.</span></div><div class="row" style="gap:10px"><span class="t2">'.$unreadCount.' unread</span>';
+        echo '<section id="amNotificationsPanel" class="sec3"><div class="sh"><span class="si" style="background:#ece6ff;color:#5141a8">'.am_v3_svg('bell', 20).'</span><div class="tdm sp"><h2>Notifications</h2><span class="cap">Updates about your candidates and jobs. Each one names the candidate and the job and links to it.</span></div><div class="row" style="gap:10px"><span class="t2">'.$unreadCount.' unread</span>';
         if ($unreadCount > 0) {
             echo '<form method="post" style="margin:0"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="mark-notifications-read"><button type="submit" class="hz-btn hz-btn--secondary">Mark all read</button></form>';
         }
@@ -13662,7 +15989,7 @@ JS;
             foreach ($rows as $row) {
                 $isUnread = empty($row['is_read']);
                 echo '<div class="qrow" style="'.($isUnread ? '' : 'background:#fff!important;').'">';
-                echo '<div class="tdm sp" style="gap:4px"><div class="row" style="gap:8px"><strong class="t1">'.e((string)$row['title']).'</strong>'.($isUnread ? '<span class="hz-badge hz-badge--screening"><span class="hz-badge__dot"></span>New</span>' : '<span class="hz-badge hz-badge--hold">Read</span>').(!empty($row['job_title']) ? '<span class="badge">'.e((string)$row['job_title']).'</span>' : '').'</div><span class="body" style="color:var(--hz-text-secondary)">'.e((string)$row['message']).'</span></div>';
+                echo '<div class="tdm sp" style="gap:4px"><div class="row" style="gap:8px"><strong class="t1">'.e((string)$row['title']).'</strong>'.($isUnread ? '<span class="hz-badge hz-badge--screening"><span class="hz-badge__dot"></span>New</span>' : '<span class="hz-badge hz-badge--hold">Read</span>').(!empty($row['job_title']) ? '<span class="badge">'.e((string)$row['job_title']).'</span>' : '').'</div><span class="body" style="color:var(--hz-text-secondary)">'.e((string)$row['message']).'</span>'.render_notification_context($db, $row).'</div>';
                 echo '<div class="row" style="gap:8px;flex-wrap:nowrap">';
                 if (!empty($row['report_id'])) {
                     echo render_open_report_btn((int)$row['report_id'], jd_assigned_meta_icons()['view'], 'icon-action-btn', true, 'View Evaluation Report');
@@ -13673,10 +16000,10 @@ JS;
                 echo '</div></div>';
             }
         }
-        echo '</section>';
+        echo $nfPager . '</section>';
         echo '<div class="row" style="justify-content:flex-start"><a class="hz-btn hz-btn--secondary hz-back-btn" href="'.e(route_url('dashboard')).'">Back to Dashboard</a></div>';
     } else {
-        echo '<div id="amNotificationsPanel" class="panel" style="margin-bottom:18px"><div class="kpi" style="margin-bottom:14px"><div><h3 style="margin:0">Candidate Selection Notifications</h3><p class="muted small" style="margin:4px 0 0">Notifications sent when Recruiters or HR mark candidates as Selected from Evaluation Reports.</p></div><div class="table-actions"><span class="badge"'.($unreadCount>0?' style="background:#fef3c7!important;color:#92400e!important"':'').'>'.$unreadCount.' unread</span>';
+        echo '<div id="amNotificationsPanel" class="panel" style="margin-bottom:18px"><div class="kpi" style="margin-bottom:14px"><div><h3 style="margin:0">Notifications</h3><p class="muted small" style="margin:4px 0 0">'.(role_allows(['admin']) ? 'Offers declined, candidates reopened, jobs filled or reopened, interview levels removed and candidate emails that could not be delivered.' : 'Updates about your candidates and jobs. Each one names the candidate and the job and links to it.').'</p></div><div class="table-actions"><span class="badge"'.($unreadCount>0?' style="background:#fef3c7!important;color:#92400e!important"':'').'>'.$unreadCount.' unread</span>';
         if ($unreadCount > 0) {
             echo '<form method="post" style="margin:0"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="mark-notifications-read"><button type="submit" class="secondary btn-sm">Mark all read</button></form>';
         }
@@ -13688,7 +16015,7 @@ JS;
             foreach ($rows as $row) {
                 $isUnread = empty($row['is_read']);
                 echo '<div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 14px;border:1px solid '.($isUnread ? '#bfdbfe' : '#e2e8f0').';background:'.($isUnread ? '#eff6ff' : '#f8fafc').';border-radius:10px">';
-                echo '<div style="flex:1;min-width:220px"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong>'.e((string)$row['title']).'</strong>'.($isUnread ? '<span class="badge">New</span>' : '<span class="badge" style="background:#f1f5f9!important;color:#475569!important">Read</span>').(!empty($row['job_title']) ? '<span class="badge" style="background:#eef2ff!important;color:#3730a3!important">'.e((string)$row['job_title']).'</span>' : '').'</div><p class="muted small" style="margin:6px 0 0">'.e((string)$row['message']).'</p></div>';
+                echo '<div style="flex:1;min-width:220px"><div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><strong>'.e((string)$row['title']).'</strong>'.($isUnread ? '<span class="badge">New</span>' : '<span class="badge" style="background:#f1f5f9!important;color:#475569!important">Read</span>').(!empty($row['job_title']) ? '<span class="badge" style="background:#eef2ff!important;color:#3730a3!important">'.e((string)$row['job_title']).'</span>' : '').'</div><p class="muted small" style="margin:6px 0 0">'.e((string)$row['message']).'</p>'.render_notification_context($db, $row).'</div>';
                 echo '<div class="table-actions">';
                 if (!empty($row['report_id'])) {
                     echo render_open_report_btn((int)$row['report_id'], jd_assigned_meta_icons()['view'], 'icon-action-btn', true, 'View Evaluation Report');
@@ -13701,6 +16028,7 @@ JS;
             echo '</div>';
         }
         echo '</div>';
+        echo $nfPager;
         echo '<div class="actions" style="justify-content:flex-start"><a class="hz-btn hz-btn--secondary hz-back-btn" href="'.e(route_url('dashboard')).'">Back to Dashboard</a></div>';
     }
     layout_end();
@@ -13753,10 +16081,10 @@ JS;
 } elseif ($action === 'change-password') {
     layout_start('Change Password',$action);flash();
     echo '<div class="grid2" style="align-items:start">';
-    echo '<div class="panel"><form id="changePasswordForm" method="post" novalidate><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="change-password"><label for="cpCurrent">Current password <span style="color:#b91c1c">*</span></label><input id="cpCurrent" type="password" name="current_password" placeholder="Enter current password"><div id="cpCurrentError" class="field-error"></div><label for="cpNew">New password <span style="color:#b91c1c">*</span></label><input id="cpNew" type="password" name="new_password" placeholder="Minimum 16 characters"><div id="cpNewError" class="field-error"></div><label for="cpConfirm">Confirm password <span style="color:#b91c1c">*</span></label><input id="cpConfirm" type="password" name="confirm_password" placeholder="Re-enter new password"><div id="cpConfirmError" class="field-error"></div><div class="actions"><a class="hz-btn hz-btn--secondary hz-back-btn" href="'.e(route_url('profile')).'">Back to Profile</a><button type="submit">Change Password</button></div></form></div>';
-    echo '<div id="passwordInstructionsPanel" class="panel"><div class="kpi" style="margin-bottom:10px"><h3 style="margin:0">Password Reset Instructions</h3><span id="pwPolicyStatus" class="badge">0 of 7 fulfilled</span></div><p class="muted small" style="margin:0 0 12px">Your new password must meet all requirements below before saving:</p><ul id="pwRulesChecklist" style="list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:8px">';
+    echo '<div class="panel"><form id="changePasswordForm" method="post" novalidate><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="change-password"><label for="cpCurrent">Current password <span style="color:#b91c1c">*</span></label><input id="cpCurrent" type="password" name="current_password" placeholder="Enter current password"><div id="cpCurrentError" class="field-error"></div><label for="cpNew">New password <span style="color:#b91c1c">*</span></label><input id="cpNew" type="password" name="new_password" placeholder="Minimum '.PASSWORD_MIN_LENGTH.' characters"><div id="cpNewError" class="field-error"></div><label for="cpConfirm">Confirm password <span style="color:#b91c1c">*</span></label><input id="cpConfirm" type="password" name="confirm_password" placeholder="Re-enter new password"><div id="cpConfirmError" class="field-error"></div><div class="actions"><a class="hz-btn hz-btn--secondary hz-back-btn" href="'.e(route_url('profile')).'">Back to Profile</a><button type="submit">Change Password</button></div></form></div>';
+    echo '<div id="passwordInstructionsPanel" class="panel"><div class="kpi" style="margin-bottom:10px"><h3 style="margin:0">Password Reset Instructions</h3><span id="pwPolicyStatus" class="badge">0 of 7 fulfilled</span></div><p class="muted small" style="margin:0 0 12px">'.e(password_policy_hint()).' Your new password must meet all requirements below before saving:</p><ul id="pwRulesChecklist" style="list-style:none;padding:0;margin:0;display:flex;flex-direction:column;gap:8px">';
     $pwInstructions = [
-        ['id' => 'ruleLen', 'text' => 'At least 16 characters long'],
+        ['id' => 'ruleLen', 'text' => 'At least ' . PASSWORD_MIN_LENGTH . ' characters long'],
         ['id' => 'ruleUpper', 'text' => 'Contains at least 1 uppercase letter (A-Z)'],
         ['id' => 'ruleLower', 'text' => 'Contains at least 1 lowercase letter (a-z)'],
         ['id' => 'ruleNumber', 'text' => 'Contains at least 1 number (0-9)'],
@@ -13769,7 +16097,7 @@ JS;
     }
     echo '</ul><div id="pwAllMetBanner" style="display:none;margin-top:12px;padding:10px 12px;border-radius:8px;background:#ecfdf5;border:1px solid #a7f3d0;color:#065f46;font-size:13px;font-weight:600">&#10003; All password reset instructions are fulfilled.</div><div id="pwMissingBanner" style="display:none;margin-top:12px;padding:10px 12px;border-radius:8px;background:#fef2f2;border:1px solid #fecaca;color:#b91c1c;font-size:13px;font-weight:600">Some password reset instructions are not fulfilled yet.</div></div>';
     echo '</div>';
-    echo '<script>(function(){var curEl=document.getElementById("cpCurrent"),newEl=document.getElementById("cpNew"),confEl=document.getElementById("cpConfirm"),statusEl=document.getElementById("pwPolicyStatus"),allMetEl=document.getElementById("pwAllMetBanner"),missingEl=document.getElementById("pwMissingBanner");function evaluatePwRules(){var cur=curEl?curEl.value:"",v=newEl?newEl.value:"",c=confEl?confEl.value:"";var checks=[{id:"ruleLen",ok:v.length>=16},{id:"ruleUpper",ok:/[A-Z]/.test(v)},{id:"ruleLower",ok:/[a-z]/.test(v)},{id:"ruleNumber",ok:/[0-9]/.test(v)},{id:"ruleSpecial",ok:/[^A-Za-z0-9]/.test(v)},{id:"ruleDifferent",ok:v!==""&&v!==cur},{id:"ruleMatch",ok:v!==""&&c!==""&&v===c}];var passed=0;checks.forEach(function(item){var li=document.getElementById(item.id);if(!li)return;var icon=li.querySelector(".pw-rule-icon");if(item.ok){passed++;li.style.background="#ecfdf5";li.style.borderColor="#a7f3d0";li.style.color="#065f46";if(icon)icon.innerHTML="&#10003;";}else{li.style.background="#f8fafc";li.style.borderColor="#e2e8f0";li.style.color="#475569";if(icon)icon.innerHTML="&#9675;";}});var allCoreMet=checks.slice(0,6).every(function(x){return x.ok;});var allMet=passed===checks.length;if(statusEl){statusEl.textContent=allMet?"All "+checks.length+" fulfilled":passed+" of "+checks.length+" fulfilled";statusEl.style.background=allMet?"#ecfdf5":"#dbeafe";statusEl.style.color=allMet?"#065f46":"#1d4ed8";}if(allMetEl&&missingEl){if(v.length===0&&c.length===0){allMetEl.style.display="none";missingEl.style.display="none";}else if(allMet){allMetEl.style.display="block";missingEl.style.display="none";}else{allMetEl.style.display="none";missingEl.style.display="block";}}return{checks:checks,allCoreMet:allCoreMet,allMet:allMet};}[curEl,newEl,confEl].forEach(function(el){if(el)el.addEventListener("input",evaluatePwRules);});evaluatePwRules();attachCustomValidation(document.getElementById("changePasswordForm"),[{id:"cpCurrent",errId:"cpCurrentError",validate:function(v){return v===""?"Current password is required.":"";}},{id:"cpNew",errId:"cpNewError",validate:function(v){if(!v)return "New password is required.";var res=evaluatePwRules();if(!res.allCoreMet){if(v.length<16)return "New password must be at least 16 characters long.";if(!/[A-Z]/.test(v))return "Include at least 1 uppercase letter.";if(!/[a-z]/.test(v))return "Include at least 1 lowercase letter.";if(!/[0-9]/.test(v))return "Include at least 1 number.";if(!/[^A-Za-z0-9]/.test(v))return "Include at least 1 special character.";if(curEl&&v===curEl.value)return "New password must be different from current password.";return "New password must fulfill all password reset instructions.";}return "";}},{id:"cpConfirm",errId:"cpConfirmError",validate:function(v){if(!v)return "Please confirm your new password.";return(newEl&&v!==newEl.value)?"New password and confirm password do not match.":"";}}]);})();</script>';
+    echo '<script>(function(){var curEl=document.getElementById("cpCurrent"),newEl=document.getElementById("cpNew"),confEl=document.getElementById("cpConfirm"),statusEl=document.getElementById("pwPolicyStatus"),allMetEl=document.getElementById("pwAllMetBanner"),missingEl=document.getElementById("pwMissingBanner");function evaluatePwRules(){var cur=curEl?curEl.value:"",v=newEl?newEl.value:"",c=confEl?confEl.value:"";var checks=[{id:"ruleLen",ok:v.length>='.PASSWORD_MIN_LENGTH.'},{id:"ruleUpper",ok:/[A-Z]/.test(v)},{id:"ruleLower",ok:/[a-z]/.test(v)},{id:"ruleNumber",ok:/[0-9]/.test(v)},{id:"ruleSpecial",ok:/[^A-Za-z0-9]/.test(v)},{id:"ruleDifferent",ok:v!==""&&v!==cur},{id:"ruleMatch",ok:v!==""&&c!==""&&v===c}];var passed=0;checks.forEach(function(item){var li=document.getElementById(item.id);if(!li)return;var icon=li.querySelector(".pw-rule-icon");if(item.ok){passed++;li.style.background="#ecfdf5";li.style.borderColor="#a7f3d0";li.style.color="#065f46";if(icon)icon.innerHTML="&#10003;";}else{li.style.background="#f8fafc";li.style.borderColor="#e2e8f0";li.style.color="#475569";if(icon)icon.innerHTML="&#9675;";}});var allCoreMet=checks.slice(0,6).every(function(x){return x.ok;});var allMet=passed===checks.length;if(statusEl){statusEl.textContent=allMet?"All "+checks.length+" fulfilled":passed+" of "+checks.length+" fulfilled";statusEl.style.background=allMet?"#ecfdf5":"#dbeafe";statusEl.style.color=allMet?"#065f46":"#1d4ed8";}if(allMetEl&&missingEl){if(v.length===0&&c.length===0){allMetEl.style.display="none";missingEl.style.display="none";}else if(allMet){allMetEl.style.display="block";missingEl.style.display="none";}else{allMetEl.style.display="none";missingEl.style.display="block";}}return{checks:checks,allCoreMet:allCoreMet,allMet:allMet};}[curEl,newEl,confEl].forEach(function(el){if(el)el.addEventListener("input",evaluatePwRules);});evaluatePwRules();attachCustomValidation(document.getElementById("changePasswordForm"),[{id:"cpCurrent",errId:"cpCurrentError",validate:function(v){return v===""?"Current password is required.":"";}},{id:"cpNew",errId:"cpNewError",validate:function(v){if(!v)return "New password is required.";var res=evaluatePwRules();if(!res.allCoreMet){if(v.length<'.PASSWORD_MIN_LENGTH.')return "New password must be at least '.PASSWORD_MIN_LENGTH.' characters long.";if(!/[A-Z]/.test(v))return "Include at least 1 uppercase letter.";if(!/[a-z]/.test(v))return "Include at least 1 lowercase letter.";if(!/[0-9]/.test(v))return "Include at least 1 number.";if(!/[^A-Za-z0-9]/.test(v))return "Include at least 1 special character.";if(curEl&&v===curEl.value)return "New password must be different from current password.";return "New password must fulfill all password reset instructions.";}return "";}},{id:"cpConfirm",errId:"cpConfirmError",validate:function(v){if(!v)return "Please confirm your new password.";return(newEl&&v!==newEl.value)?"New password and confirm password do not match.":"";}}]);})();</script>';
     layout_end();
 } elseif ($action === 'tech') {
     layout_start('Tech Stack & R&D',$action);echo '<div class="grid2"><div class="panel"><h3>Application stack</h3><ul><li>PHP 8</li><li>MySQL / MariaDB</li><li>PDO</li><li>HTML5, CSS, vanilla JavaScript</li><li>Groq-compatible AI API</li></ul></div><div class="panel"><h3>Architecture</h3><p>Session-based authentication, server-rendered PHP pages, prepared SQL statements, JSON MySQL fields, and AI-generated assessment content.</p></div></div>';layout_end();
@@ -13834,24 +16162,22 @@ JS;
         echo '<div class="cards">';
         echo '<a class="card hz-card-link" href="'.e(route_url('recruiters-list')).'"><div class="muted">Team Members</div><div class="metric">'.(int)$teamCountStmt->fetchColumn().'</div></a>';
         echo '<a class="card hz-card-link" href="'.e($execInviteUrl).'"><div class="muted">Invitations</div><div class="metric">'.$invTotal.'</div></a>';
-        echo '<a class="card hz-card-link" href="'.e(route_url('reports')).'"><div class="muted">Submissions</div><div class="metric">'.(int)($subMetrics['submissions'] ?? 0).'</div><div class="muted small" style="margin-top:4px">'.$resumeUploadCount.' resume upload(s)</div></a>';
-        echo '<a class="card hz-card-link" href="'.e($execOnboardUrl).'"><div class="muted">Onboarded</div><div class="metric">'.(int)($subMetrics['onboarded'] ?? 0).'</div></a>';
+        echo '<a class="card hz-card-link" href="'.e(route_url('reports')).'"><div class="muted" title="'.e(pipeline_count_tip('submitted')).'">Assessments submitted</div><div class="metric">'.(int)($subMetrics['submissions'] ?? 0).'</div><div class="muted small" style="margin-top:4px" title="'.e(pipeline_count_tip('uploads')).'">'.$resumeUploadCount.' resume upload(s)</div></a>';
+        echo '<a class="card hz-card-link" href="'.e($execOnboardUrl).'"><div class="muted" title="'.e(pipeline_count_tip('onboarded')).'">Onboarded</div><div class="metric">'.(int)($subMetrics['onboarded'] ?? 0).'</div></a>';
         echo '</div>';
-        $recentStmt=$db->prepare("SELECT r.id,r.candidate_name,r.total_score,r.max_score,r.job_knowledge_match,r.is_onboarded,r.onboarding_decision,r.created_at,u.full_name AS owner_name,u.email AS owner_email,u.role AS owner_role,j.role_or_topic FROM candidate_evaluation_reports r $execJoins JOIN users u ON u.id = $execOwner WHERE u.role IN ($rolePlaceholders){$execUScope}{$execJScope} ORDER BY r.id DESC LIMIT 10");
+        $recentStmt=$db->prepare("SELECT STRAIGHT_JOIN r.id,r.candidate_name,r.total_score,r.max_score,r.job_knowledge_match,r.is_onboarded,r.is_selected,r.offer_status,r.closed_reason,r.onboarding_decision,r.created_at,u.full_name AS owner_name,u.email AS owner_email,u.role AS owner_role,j.role_or_topic FROM candidate_evaluation_reports r $execJoins JOIN users u ON u.id = $execOwner WHERE u.role IN ($rolePlaceholders){$execUScope}{$execJScope} ORDER BY r.id DESC LIMIT 10");
         $recentStmt->execute($visibleRoles);
         $recent=$recentStmt->fetchAll();
-        echo '<div class="panel"><div class="kpi" style="margin-bottom:12px"><h2 style="margin:0">Recent Team Submissions</h2><a class="btn secondary btn-sm" href="'.e(route_url('team-matrix')).'">Open Team Matrix</a></div><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search candidate, job role or team member...','cols'=>[['col'=>'Job Role','mode'=>'text'],['col'=>'Team Member','mode'=>'text'],'Role','Onboarded']]).'><tr><th>Candidate</th><th>Job Role</th><th>Team Member</th><th>Role</th><th>Score</th><th>Job Match</th><th>Onboarded</th><th>Date</th></tr>';
+        echo '<div class="panel"><div class="kpi" style="margin-bottom:12px"><h2 style="margin:0">Recent Team Submissions</h2><a class="btn secondary btn-sm" href="'.e(route_url('team-matrix')).'">Open Team Matrix</a></div><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search candidate, job role or team member...','cols'=>[['col'=>'Job Role','mode'=>'text'],['col'=>'Team Member','mode'=>'text'],'Role','Status']]).'><tr><th>Candidate</th><th>Job Role</th><th>Team Member</th><th>Role</th><th>Score</th><th>Job Match</th><th>Status</th><th>Date</th></tr>';
         foreach($recent as $row){
             $dec = strtolower(trim((string)($row['onboarding_decision'] ?? '')));
-            $onbBadge = (!empty($row['is_onboarded']) || $dec === 'onboarded')
-                ? render_status_badge('Onboarded')
-                : ($dec === 'rejected' ? render_status_badge('Rejected') : render_status_badge('Pending'));
+            $onbBadge = report_pipeline_status_badge($row); // AM-09: shared status labels
             echo '<tr><td>'.e($row['candidate_name'] ?: 'Candidate').'</td><td>'.e($row['role_or_topic'] ?: '—').'</td><td>'.e($row['owner_name'] ?: $row['owner_email'] ?: '—').'</td><td><span class="badge">'.e(role_display_label((string)$row['owner_role'])).'</span></td><td>'.e((string)$row['total_score']).' / '.e((string)$row['max_score']).'</td><td>'.e((string)$row['job_knowledge_match']).'%</td><td>'.$onbBadge.'</td><td>'.e($row['created_at']).'</td></tr>';
         }
         if(!$recent)echo '<tr><td colspan="8" class="muted">No submissions.</td></tr>';
         echo '</table></div></div>';
 
-        $recentResStmt = $db->prepare("SELECT cr.id, cr.candidate_name, cr.candidate_email, cr.screening_status, cr.assessment_status, cr.created_at, u.full_name AS uploader_name, u.email AS uploader_email, u.role AS uploader_role, j.role_or_topic, (SELECT m.match_score FROM job_match_results m WHERE m.candidate_resume_id=cr.id ORDER BY m.id DESC LIMIT 1) AS match_score FROM candidate_resumes cr JOIN jd_uploads j ON j.id=cr.source_material_id JOIN users u ON u.id=cr.uploaded_by_user_id WHERE u.role IN ($rolePlaceholders){$execUScope}{$execJScope} ORDER BY cr.id DESC LIMIT 10");
+        $recentResStmt = $db->prepare("SELECT STRAIGHT_JOIN cr.id, cr.candidate_name, cr.candidate_email, cr.screening_status, cr.assessment_status, cr.created_at, u.full_name AS uploader_name, u.email AS uploader_email, u.role AS uploader_role, j.role_or_topic, (SELECT m.match_score FROM job_match_results m WHERE m.candidate_resume_id=cr.id ORDER BY m.id DESC LIMIT 1) AS match_score FROM candidate_resumes cr JOIN jd_uploads j ON j.id=cr.source_material_id JOIN users u ON u.id=cr.uploaded_by_user_id WHERE u.role IN ($rolePlaceholders){$execUScope}{$execJScope} ORDER BY cr.id DESC LIMIT 10");
         $recentResStmt->execute($visibleRoles);
         $recentResRows = $recentResStmt->fetchAll();
         echo '<div id="execRecentResumesPanel" class="panel" style="margin-top:18px"><div class="kpi" style="margin-bottom:12px"><h2 style="margin:0">Recent Candidate Resume Submissions</h2><span class="badge">'.$resumeUploadCount.' total upload(s)</span></div><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search candidate, job role or submitter...','cols'=>[['col'=>'Job Role','mode'=>'text'],['col'=>'Submitted By','mode'=>'text'],'Role','Screening Status','Assessment Status']]).'><tr><th>Candidate</th><th>Job Role</th><th>Submitted By</th><th>Role</th><th>Job Match</th><th>Screening Status</th><th>Assessment Status</th><th>Date</th></tr>';
@@ -13953,8 +16279,8 @@ JS;
         $matrixOnboardUrl = $matrixRole === 'account_manager' ? route_url('onboarding-feedback') : (route_url('yearly-performance') . '#perfOnboardedDetail');
         echo '<div class="cards">';
         echo '<a class="card hz-card-link" href="'.e(route_url('recruiters-list')).'"><div class="muted">Team Members</div><div class="metric">'.$totalMembers.'</div></a>';
-        echo '<a class="card hz-card-link" href="'.e(route_url('reports')).'"><div class="muted">Total Submissions</div><div class="metric">'.$totalSubmissions.'</div><div class="muted small" style="margin-top:4px">'.$totalResumes.' resume upload(s)</div></a>';
-        echo '<a class="card hz-card-link" href="'.e($matrixOnboardUrl).'"><div class="muted">Onboarded Candidates</div><div class="metric">'.$totalOnboarded.'</div></a>';
+        echo '<a class="card hz-card-link" href="'.e(route_url('reports')).'"><div class="muted" title="'.e(pipeline_count_tip('submitted')).'">Assessments submitted</div><div class="metric">'.$totalSubmissions.'</div><div class="muted small" style="margin-top:4px" title="'.e(pipeline_count_tip('uploads')).'">'.$totalResumes.' resume upload(s)</div></a>';
+        echo '<a class="card hz-card-link" href="'.e($matrixOnboardUrl).'"><div class="muted" title="'.e(pipeline_count_tip('onboarded')).'">Onboarded</div><div class="metric">'.$totalOnboarded.'</div></a>';
         echo '<a class="card hz-card-link" href="'.e(route_url('yearly-performance')).'"><div class="muted">Onboard Rate / Avg Score</div><div class="metric">'.$overallOnboardRate.'% <span class="muted small" style="font-size:13px">/ '.$avgTeamScore.'%</span></div></a>';
         echo '</div>';
 
@@ -13997,7 +16323,7 @@ JS;
         if (!$teamRows) echo '<tr><td colspan="10" class="muted">No team members found for this hierarchy scope.</td></tr>';
         echo '</table></div></div>';
 
-        $candStmt = $db->prepare("SELECT r.id, r.candidate_name, r.total_score, r.max_score, r.job_knowledge_match, r.communication_score, r.is_onboarded, r.onboarding_decision, r.created_at, u.full_name AS owner_name, u.email AS owner_email, u.role AS owner_role, j.role_or_topic
+        $candStmt = $db->prepare("SELECT r.id, r.candidate_name, r.total_score, r.max_score, r.job_knowledge_match, r.communication_score, r.is_onboarded, r.is_selected, r.offer_status, r.closed_reason, r.onboarding_decision, r.created_at, u.full_name AS owner_name, u.email AS owner_email, u.role AS owner_role, j.role_or_topic
             FROM candidate_evaluation_reports r
             $execJoins
             JOIN users u ON u.id = $execOwner
@@ -14006,13 +16332,11 @@ JS;
         $candStmt->execute($activeRoles);
         $candRows = $candStmt->fetchAll();
 
-        echo '<div class="panel"><h3 style="margin-top:0">Candidate Recruitment Performance</h3><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search candidate, job role or submitter...','cols'=>[['col'=>'Job Role','mode'=>'text'],['col'=>'Submitted By','mode'=>'text'],'Hierarchy Role','Onboard Status']]).'><tr><th>Candidate</th><th>Job Role</th><th>Submitted By</th><th>Hierarchy Role</th><th>Assessment Score</th><th>Job Match</th><th>Onboard Status</th><th>Action</th></tr>';
+        echo '<div class="panel"><h3 style="margin-top:0">Candidate Recruitment Performance</h3><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search candidate, job role or submitter...','cols'=>[['col'=>'Job Role','mode'=>'text'],['col'=>'Submitted By','mode'=>'text'],'Hierarchy Role','Status']]).'><tr><th>Candidate</th><th>Job Role</th><th>Submitted By</th><th>Hierarchy Role</th><th>Assessment Score</th><th>Job Match</th><th>Status</th><th>Action</th></tr>';
         foreach ($candRows as $cr) {
             $pct = (float)$cr['max_score'] > 0 ? round(((float)$cr['total_score'] / (float)$cr['max_score']) * 100, 1) : 0.0;
             $dec = strtolower(trim((string)($cr['onboarding_decision'] ?? '')));
-            $onbCell = (!empty($cr['is_onboarded']) || $dec === 'onboarded')
-                ? render_status_badge('Onboarded')
-                : ($dec === 'rejected' ? render_status_badge('Rejected') : render_status_badge('Pending'));
+            $onbCell = report_pipeline_status_badge($cr); // AM-09: shared status labels
             echo '<tr>';
             echo '<td><strong>'.e($cr['candidate_name'] ?: 'Candidate').'</strong></td>';
             echo '<td>'.e($cr['role_or_topic'] ?: 'Assessment').'</td>';
@@ -14035,11 +16359,11 @@ JS;
         $statusFilter = trim((string)($dirFilters['status'] ?? 'all'));
 
         $stmt = $db->prepare("SELECT u.id, u.email, u.full_name, u.organization_name, u.role, u.profile_image, u.is_active, u.created_at,
-            (SELECT COUNT(*) FROM jd_assignments ja WHERE ja.assigned_to_user_id=u.id) AS assigned_jds,
-            (SELECT COUNT(*) FROM candidate_resumes cr WHERE cr.uploaded_by_user_id=u.id) AS uploads_count,
-            (SELECT COUNT(*) FROM assessment_invitations ai WHERE ai.invited_by_user_id=u.id AND ai.status='submitted') AS submitted_count,
-            (SELECT COUNT(*) FROM candidate_evaluation_reports cer WHERE (cer.selected_by_user_id=u.id OR cer.submitted_by_user_id=u.id) AND COALESCE(cer.is_selected,0)=1) AS selected_count,
-            (SELECT COUNT(*) FROM candidate_evaluation_reports cer WHERE (cer.onboarded_by_user_id=u.id OR cer.submitted_by_user_id=u.id) AND (COALESCE(cer.is_onboarded,0)=1 OR COALESCE(cer.onboarding_decision,'')='onboarded')) AS onboarded_count
+            (SELECT COUNT(*) FROM jd_assignments ja WHERE ja.assigned_to_user_id=u.id" . org_scope_jd_sql($execScopeIds, 'ja.source_material_id') . ") AS assigned_jds,
+            (SELECT COUNT(*) FROM candidate_resumes cr WHERE cr.uploaded_by_user_id=u.id" . org_scope_jd_sql($execScopeIds, 'cr.source_material_id') . ") AS uploads_count,
+            (SELECT COUNT(*) FROM assessment_invitations ai WHERE ai.invited_by_user_id=u.id AND ai.status='submitted'" . ($execScopeIds === null ? '' : ' AND ai.assessment_generation_id IN (SELECT ag.id FROM assessment_generations ag WHERE 1=1' . org_scope_jd_sql($execScopeIds, 'ag.source_material_id') . ')') . ") AS submitted_count,
+            (SELECT COUNT(*) FROM candidate_evaluation_reports cer WHERE (cer.selected_by_user_id=u.id OR cer.submitted_by_user_id=u.id) AND COALESCE(cer.is_selected,0)=1" . ($execScopeIds === null ? '' : ' AND cer.assessment_generation_id IN (SELECT ag.id FROM assessment_generations ag WHERE 1=1' . org_scope_jd_sql($execScopeIds, 'ag.source_material_id') . ')') . ") AS selected_count,
+            (SELECT COUNT(*) FROM candidate_evaluation_reports cer WHERE (cer.onboarded_by_user_id=u.id OR cer.submitted_by_user_id=u.id) AND (COALESCE(cer.is_onboarded,0)=1 OR COALESCE(cer.onboarding_decision,'')='onboarded')" . ($execScopeIds === null ? '' : ' AND cer.assessment_generation_id IN (SELECT ag.id FROM assessment_generations ag WHERE 1=1' . org_scope_jd_sql($execScopeIds, 'ag.source_material_id') . ')') . ") AS onboarded_count
             FROM users u
             WHERE u.role IN ($rolePlaceholders){$execUScope}
             ORDER BY FIELD(u.role,'account_manager','hr','recruiter'), COALESCE(u.full_name, u.email)");
@@ -14159,7 +16483,7 @@ JS;
 
         $summarySql = "SELECT $groupExpr AS bucket, $labelExpr AS period_label,
             COUNT(DISTINCT r.id) AS submissions,
-            SUM(CASE WHEN COALESCE(r.is_selected,0)=1 THEN 1 ELSE 0 END) AS selected_cnt,
+            SUM(CASE WHEN " . pipeline_count_sql('selected') . " THEN 1 ELSE 0 END) AS selected_cnt,
             SUM(CASE WHEN $onbExpr THEN 1 ELSE 0 END) AS onboarded,
             ROUND(AVG(CASE WHEN r.max_score>0 THEN (r.total_score/r.max_score)*100 ELSE r.total_score END), 1) AS average_score
             FROM candidate_evaluation_reports r
@@ -14185,7 +16509,7 @@ JS;
         $subListStmt->execute(array_merge($resPeriodParams, $activePerfRoles, $memberIdFilter > 0 ? [$memberIdFilter] : []));
         $submittedDetailRows = $subListStmt->fetchAll();
 
-        $onbListSql = "SELECT r.id AS report_id, r.candidate_name, r.total_score, r.max_score, r.job_knowledge_match, r.is_onboarded, r.onboarding_decision,
+        $onbListSql = "SELECT r.id AS report_id, r.candidate_name, r.total_score, r.max_score, r.job_knowledge_match, r.is_onboarded, r.is_selected, r.offer_status, r.closed_reason, r.onboarding_decision,
             COALESCE(r.onboarded_at, r.selected_at, r.created_at) AS onboarded_date,
             j.role_or_topic,
             subu.full_name AS submitter_name, subu.email AS submitter_email, subu.role AS submitter_role,
@@ -14235,10 +16559,10 @@ JS;
         echo '</form></div>';
 
         echo '<div class="stats" style="margin-bottom:18px">';
-        echo '<div class="card stat hz-card-link" role="button" tabindex="0" onclick="document.getElementById(\'perfSubmissionsDetail\')&&document.getElementById(\'perfSubmissionsDetail\').scrollIntoView({behavior:\'smooth\',block:\'start\'})"><span class="muted small">Candidate Uploads ('.e(ucfirst($periodType)).')</span><strong>'.count($submittedDetailRows).'</strong></div>';
-        echo '<a class="card stat hz-card-link" href="'.e(route_url('reports')).'"><span class="muted small">Assessments Submitted</span><strong>'.$totAssessSubs.'</strong></a>';
-        echo '<a class="card stat hz-card-link" href="'.e(route_url('reports')).'"><span class="muted small">Selected Candidates</span><strong>'.$totSelCount.'</strong></a>';
-        echo '<a class="card stat hz-card-link" href="'.e(route_url('onboarding-feedback')).'"><span class="muted small">Onboarded Candidates</span><strong>'.$totOnbCount.'</strong></a>';
+        echo '<div class="card stat hz-card-link" role="button" tabindex="0" onclick="document.getElementById(\'perfSubmissionsDetail\')&&document.getElementById(\'perfSubmissionsDetail\').scrollIntoView({behavior:\'smooth\',block:\'start\'})"><span class="muted small" title="'.e(pipeline_count_tip('uploads')).'">Resume uploads ('.e(ucfirst($periodType)).')</span><strong>'.count($submittedDetailRows).'</strong></div>';
+        echo '<a class="card stat hz-card-link" href="'.e(route_url('reports')).'"><span class="muted small" title="'.e(pipeline_count_tip('submitted')).'">Assessments submitted</span><strong>'.$totAssessSubs.'</strong></a>';
+        echo '<a class="card stat hz-card-link" href="'.e(route_url('reports')).'"><span class="muted small" title="'.e(pipeline_count_tip('selected')).'">Selected (any outcome)</span><strong>'.$totSelCount.'</strong></a>';
+        echo '<a class="card stat hz-card-link" href="'.e(route_url('onboarding-feedback')).'"><span class="muted small" title="'.e(pipeline_count_tip('onboarded')).'">Onboarded</span><strong>'.$totOnbCount.'</strong></a>';
         echo '</div>';
 
         echo '<div class="panel" style="margin-bottom:18px"><h3 style="margin-top:0">'.e(ucfirst($periodType)).' Performance Breakdown</h3><div style="overflow-x:auto"><table><tr><th>'.($periodType==='yearly'?'Month':($periodType==='weekly'?'Day':'Hour')).'</th><th>Submissions</th><th>Selected</th><th>Onboarded</th><th>Average Score</th></tr>';
@@ -14272,12 +16596,12 @@ JS;
                 $pct = (float)$or['max_score'] > 0 ? round(((float)$or['total_score'] / (float)$or['max_score']) * 100, 1) : 0;
                 $dec = strtolower(trim((string)($or['onboarding_decision'] ?? '')));
                 $isOnb = !empty($or['is_onboarded']) || $dec === 'onboarded';
-                $decBadge = $isOnb ? render_status_badge('Onboarded') : ($dec === 'rejected' ? render_status_badge('Rejected') : render_status_badge('Selected'));
+                $decBadge = report_pipeline_status_badge($or); // AM-09: shared status labels
                 echo '<tr><td><strong>'.e((string)($or['candidate_name'] ?: 'Candidate')).'</strong></td>';
                 echo '<td>'.e((string)($or['role_or_topic'] ?: 'Job Role')).'</td>';
                 echo '<td>'.e((string)($or['submitter_name'] ?: $or['submitter_email'] ?: 'Recruiter')).' <span class="badge">'.e(role_display_label((string)($or['submitter_role'] ?: 'recruiter'))).'</span></td>';
                 echo '<td>'.($or['selector_name'] || $or['selector_email'] ? e((string)($or['selector_name'] ?: $or['selector_email'])).' <span class="badge">'.e(role_display_label((string)($or['selector_role'] ?: 'recruiter'))).'</span>' : '<span class="muted">—</span>').'</td>';
-                echo '<td>'.($isOnb && ($or['onboarder_name'] || $or['onboarder_email']) ? '<strong>'.e((string)($or['onboarder_name'] ?: $or['onboarder_email'])).'</strong> <span class="badge">'.e(role_display_label((string)($or['onboarder_role'] ?: 'account_manager'))).'</span>' : '<span class="muted">Pending AM</span>').'</td>';
+                echo '<td>'.($isOnb && ($or['onboarder_name'] || $or['onboarder_email']) ? '<strong>'.e((string)($or['onboarder_name'] ?: $or['onboarder_email'])).'</strong> <span class="badge">'.e(role_display_label((string)($or['onboarder_role'] ?: 'account_manager'))).'</span>' : '<span class="muted">'.(report_awaiting_am_decision($or) ? 'Awaiting AM decision' : '—').'</span>').'</td>';
                 echo '<td>'.e((string)$or['total_score']).' / '.e((string)$or['max_score']).' ('.$pct.'%)</td>';
                 echo '<td>'.$decBadge.'</td>';
                 echo '<td class="small">'.e((string)$or['onboarded_date']).'</td></tr>';
@@ -14291,17 +16615,54 @@ JS;
     }
 } elseif ($action === 'candidate-dashboard') {
     layout_start('Candidate Dashboard',$action);flash();
-    if(!candidate_email_verified()){render_verify_email_notice();layout_end();exit;}
-    $email=current_user()['email'];$uid=current_user()['id'];
-    $stmt=$db->prepare('SELECT r.* FROM candidate_evaluation_reports r LEFT JOIN assessment_invitations i ON i.evaluation_report_id=r.id WHERE r.candidate_user_id=? OR i.candidate_email=? ORDER BY r.id DESC LIMIT 1');
-    $stmt->execute([$uid,$email]);$report=$stmt->fetch();
-    $overall='--';$recommendation='No assessment submitted yet';
-    if($report){$overall=(float)$report['max_score']>0?round((float)$report['total_score']/(float)$report['max_score']*100,1).'%':'--';$score=(float)($report['max_score']>0?(float)$report['total_score']/(float)$report['max_score']*100:0);$recommendation=$score>=75?'Strong Match':($score>=50?'Potential Match':'Needs Review');}
-    echo '<div class="stats"><a class="card stat hz-card-link" href="'.e(route_url('candidate-reports')).'"><span class="muted small">Overall Score</span><strong>'.e($overall).'</strong></a><a class="card stat hz-card-link" href="'.e(route_url('candidate-reports')).'"><span class="muted small">Recommendation</span><strong style="font-size:15px">'.e($recommendation).'</strong></a></div>';
-    echo '<div class="actions"><a class="btn" href="'.e(route_url('candidate-dashboard')).'">Candidate Dashboard</a><a class="btn secondary" href="'.e(route_url('candidate-reports')).'" title="View Evaluation Reports">'.jd_assigned_meta_icons()['view'].' View Evaluation Reports</a></div>';
+    if(!candidate_email_verified()){echo render_candidate_welcome(false);render_verify_email_notice();layout_end();exit;}
+    // CAND-10/CAND-11: neutral stage per job; no recommendation labels, resume match or screening scores.
+    $candApps = candidate_applications($db, current_user());
+    $candPending = 0; $candSubmitted = 0;
+    foreach ($candApps as $ca) {
+        if (!empty($ca['invitation_id']) && (string)($ca['invitation_status'] ?? '') !== 'submitted') $candPending++;
+        if (!empty($ca['report_id'])) $candSubmitted++;
+    }
+    echo candidate_cards_css();
+    if (!$candApps) {
+        echo render_candidate_welcome(true);
+    } else {
+        echo '<div class="stats"><a class="card stat hz-card-link" href="#myApplications"><span class="muted small">My applications</span><strong>'.count($candApps).'</strong></a><a class="card stat hz-card-link" href="'.e(route_url('candidate-assessments')).'"><span class="muted small">Assessments to take</span><strong>'.$candPending.'</strong></a><a class="card stat hz-card-link" href="'.e(route_url('candidate-reports')).'"><span class="muted small">Assessments submitted</span><strong>'.$candSubmitted.'</strong></a></div>';
+        echo '<div class="panel" id="myApplications"><h3 style="margin:0 0 4px">My applications</h3><p class="muted small" style="margin:0 0 12px">Where you are in the hiring process for each job.</p><div style="overflow-x:auto"><table class="hz-cand-cards"><tr class="hz-cc-head"><th>Job</th><th>Applied / invited</th><th>Current stage</th><th>Next interview</th><th>Action</th></tr>';
+        foreach ($candApps as $ca) {
+            $caNext = $ca['next_interview'] ?? null;
+            $caNextTxt = $caNext ? date('D, d M Y', (int)$caNext['ts']).($caNext['time'] !== '' ? ', '.date('h:i A', (int)$caNext['ts']) : '').(trim((string)$caNext['mode']) !== '' ? ' &middot; '.e((string)$caNext['mode']) : '') : '<span class="muted">&mdash;</span>';
+            $caOpen = !empty($ca['invitation_id']) && (string)($ca['invitation_status'] ?? '') !== 'submitted';
+            if ($caOpen) {
+                $caAct = '<a class="btn" href="'.e(route_url('candidate-assessment', ['token' => (string)$ca['invitation_token']])).'" target="_blank" rel="noopener">'.(!empty($ca['started_at']) ? 'Continue assessment' : 'Start assessment').'</a>';
+            } elseif (!empty($ca['report_id']) && !empty($ca['invitation_token'])) {
+                $caAct = '<a class="btn secondary" href="'.e(route_url('public-report', ['token' => (string)$ca['invitation_token']])).'">View result</a>';
+            } else {
+                $caAct = '<span class="muted">&mdash;</span>';
+            }
+            echo '<tr><td class="hz-cc-title" data-label="Job"><strong>'.e(trim((string)($ca['role_or_topic'] ?? '')) ?: 'Job').'</strong></td><td data-label="Applied / invited">'.e($ca['date'] !== '' ? date('d M Y', strtotime((string)$ca['date'])) : '—').'</td><td data-label="Current stage">'.candidate_stage_badge((string)$ca['stage']).'</td><td data-label="Next interview">'.$caNextTxt.'</td><td class="hz-cc-action">'.$caAct.'</td></tr>';
+        }
+        echo '</table></div></div>';
+    }
     layout_end();
 } elseif ($action === 'candidate-assessments') {
-    layout_start('My Assessments',$action);flash();if(!candidate_email_verified()){render_verify_email_notice();layout_end();exit;}$email=current_user()['email'];$candIcons=jd_assigned_meta_icons();$stmt=$db->prepare('SELECT i.*,a.num_questions,a.difficulty FROM assessment_invitations i JOIN assessment_generations a ON a.id=i.assessment_generation_id WHERE i.candidate_email=? OR i.candidate_user_id=? ORDER BY i.id DESC');$stmt->execute([$email,current_user()['id']]);$rows=$stmt->fetchAll();echo '<div class="panel"><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search...','cols'=>['Status','Difficulty']]).'><tr><th>Name</th><th>Status</th><th>Questions</th><th>Difficulty</th><th>Action</th></tr>';    foreach($rows as $row){echo '<tr><td>'.e($row['candidate_name']).'</td><td>'.e($row['status'] ?: 'pending').'</td><td>'.(int)$row['num_questions'].'</td><td>'.e($row['difficulty']).'</td><td>'.($row['status']==='submitted'?'<a class="icon-action-btn" href="'.e(route_url('candidate-reports')).'" target="_blank" rel="noopener" title="View Report" aria-label="View Report">'.$candIcons['view'].'</a>':'<a class="btn" href="'.e(route_url('candidate-assessment', ['token' => $row['invitation_token']])).'" target="_blank" rel="noopener">Start</a>').'</td></tr>';}if(!$rows)echo '<tr><td colspan="5" class="muted">No assessments assigned.</td></tr>';echo '</table></div></div>';layout_end();
+    layout_start('My Assessments',$action);flash();if(!candidate_email_verified()){render_verify_email_notice();layout_end();exit;}
+    $email=current_user()['email'];
+    $stmt=$db->prepare('SELECT i.*,a.num_questions,a.difficulty,j.role_or_topic FROM assessment_invitations i JOIN assessment_generations a ON a.id=i.assessment_generation_id LEFT JOIN jd_uploads j ON j.id=a.source_material_id WHERE i.candidate_email=? OR i.candidate_user_id=? ORDER BY i.id DESC');
+    $stmt->execute([$email,current_user()['id']]);$rows=$stmt->fetchAll();
+    echo candidate_cards_css();
+    if(!$rows){echo '<div class="panel"><h3 style="margin:0 0 6px">No assessments yet</h3><p class="muted" style="margin:0;line-height:1.6">When a recruiter invites you, the assessment appears here and you also get an email with the link. You can follow your applications on the <a href="'.e(route_url('candidate-dashboard')).'">Dashboard</a>.</p></div>';layout_end();exit;}
+    echo '<div class="panel"><div style="overflow-x:auto"><table class="hz-cand-cards"'.hz_filter_attr(['search'=>'Search job...','cols'=>['Status']]).'><tr class="hz-cc-head"><th>Job</th><th>Invited on</th><th>Questions</th><th>Time limit</th><th>Status</th><th>Action</th></tr>';
+    foreach($rows as $row){
+        $maSub = (string)$row['status'] === 'submitted';
+        $maStatus = $maSub ? 'Submitted' : (!empty($row['started_at']) ? 'In progress' : 'Not started');
+        $maMins = (int)($row['duration_minutes'] ?? 0) ?: 30;
+        $maAct = $maSub
+            ? '<a class="btn secondary" href="'.e(route_url('public-report', ['token' => $row['invitation_token']])).'">View result</a>'
+            : '<a class="btn" href="'.e(route_url('candidate-assessment', ['token' => $row['invitation_token']])).'" target="_blank" rel="noopener">'.(!empty($row['started_at']) ? 'Continue' : 'Start').'</a>';
+        echo '<tr><td class="hz-cc-title" data-label="Job"><strong>'.e(trim((string)($row['role_or_topic'] ?? '')) ?: 'Assessment').'</strong></td><td data-label="Invited on">'.e($row['created_at'] ? date('d M Y', strtotime((string)$row['created_at'])) : '—').'</td><td data-label="Questions">'.(int)$row['num_questions'].'</td><td data-label="Time limit">'.$maMins.' min</td><td data-label="Status">'.candidate_stage_badge($maStatus).'</td><td class="hz-cc-action">'.$maAct.'</td></tr>';
+    }
+    echo '</table></div></div>';layout_end();
 } else {
     layout_start('Dashboard',$action);echo '<div class="panel"><p class="error">Page not found.</p></div>';layout_end();
 }
