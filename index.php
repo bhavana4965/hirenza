@@ -3244,7 +3244,7 @@ function resume_counts_as_submitted(array $r): bool {
  */
 function recruiter_dashboard_counts(PDO $db, int $uid): array {
     $out = ['mine' => 0, 'team' => 0, 'qualified' => 0, 'rejected' => 0, 'completed' => 0, 'per_job' => [], 'mine_per_job' => []];
-    $st = $db->prepare('SELECT r.source_material_id, r.uploaded_by_user_id, r.screening_status, r.assessment_status, m.match_score FROM candidate_resumes r JOIN jd_uploads j ON j.id=r.source_material_id LEFT JOIN job_match_results m ON m.id=(SELECT MAX(id) FROM job_match_results WHERE candidate_resume_id=r.id) WHERE (r.uploaded_by_user_id=? OR j.id IN (SELECT source_material_id FROM jd_assignments WHERE assigned_to_user_id=?)) AND ' . resume_submitted_sql('r'));
+    $st = $db->prepare('SELECT r.source_material_id, r.uploaded_by_user_id, r.screening_status, r.assessment_status, ' . latest_match_score_sql('r') . ' AS match_score FROM candidate_resumes r JOIN jd_uploads j ON j.id=r.source_material_id WHERE (r.uploaded_by_user_id=? OR j.id IN (SELECT source_material_id FROM jd_assignments WHERE assigned_to_user_id=?)) AND ' . resume_submitted_sql('r'));
     $st->execute([$uid, $uid]);
     foreach ($st->fetchAll() as $r) {
         $sid = (int)$r['source_material_id'];
@@ -3590,6 +3590,35 @@ function master_city_usage(PDO $db, array $loc): int {
 function recruitment_dashboard_label(string $role): string {
     return $role === 'hr' ? 'Recruitment Dashboard' : 'Dashboard';
 }
+function ensure_fix_j_schema(PDO $db): void {
+    // PERF-07 (2026_12_fix_j_v1): covering indexes so the Recruiter / HR dashboard counts, the Qualified / Rejected
+    // split and the latest match score are read without loading resume rows (which hold the full resume text).
+    try {
+        $done = $db->prepare('SELECT 1 FROM schema_migrations WHERE version=?');
+        $done->execute(['2026_12_fix_j_v1']);
+        if ($done->fetchColumn()) return;
+        $idx = [
+            ['candidate_resumes', 'idx_cr_dash_job', '(source_material_id, is_deleted_from_match, uploaded_by_user_id, screening_status, assessment_status, is_bulk_upload)'],
+            ['candidate_resumes', 'idx_cr_dash_uploader', '(uploaded_by_user_id, is_deleted_from_match, source_material_id, screening_status, assessment_status, is_bulk_upload)'],
+            ['job_match_results', 'idx_jmr_resume_latest', '(candidate_resume_id, id, match_score)'],
+        ];
+        foreach ($idx as [$t, $name, $cols]) {
+            if (!db_has_index($db, $t, $name)) {
+                $db->exec("ALTER TABLE $t ADD INDEX $name $cols");
+            }
+        }
+        $db->query('ANALYZE TABLE candidate_resumes, job_match_results')->fetchAll();
+        $db->prepare('INSERT IGNORE INTO schema_migrations (version) VALUES (?)')->execute(['2026_12_fix_j_v1']);
+    } catch (Throwable $e) {
+        error_log('Hirenza fix_j migration failed: ' . $e->getMessage());
+    }
+}
+
+/** PERF-07: SQL for a resume's latest match score (alias of candidate_resumes given), read from idx_jmr_resume_latest. */
+function latest_match_score_sql(string $r = 'r'): string {
+    return "(SELECT jmx.match_score FROM job_match_results jmx WHERE jmx.candidate_resume_id = {$r}.id ORDER BY jmx.id DESC LIMIT 1)";
+}
+
 function ensure_fix_i_schema(PDO $db): void {
     // Group I (2026_12_fix_i_v1): match-result fingerprint (PERF-03), "name not found" flag (FILE-03),
     // covering indexes for the Executive Dashboard / SLA checks (PERF-05) and paged lists (PERF-06).
@@ -3928,7 +3957,7 @@ function hz_paged_table(string $html, string $key, int $perPage = 50, ?array $de
 /** PERF-06 / D-FU: same rule as render_qualified_and_rejected_sections() for splitting candidates. */
 function qualification_row_is_rejected(array $r): bool {
     $scr = strtolower(trim((string)($r['screening_status'] ?? 'pending')));
-    return $scr === 'rejected' || ($r['match_score'] !== null && (float)$r['match_score'] < 50.0);
+    return $scr === 'rejected' || ($r['match_score'] !== null && !match_score_passes((float)$r['match_score']));
 }
 
 /**
@@ -4814,6 +4843,7 @@ function ensure_jd_assignment_schema(PDO $db): void {
     ensure_fix_g_schema($db);
     ensure_fix_h_schema($db);
     ensure_fix_i_schema($db);
+    ensure_fix_j_schema($db);
 }
 
 /* ---------- Client interview workflow (L1 / L2 / L3) ---------- */
@@ -7978,6 +8008,33 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         header('Content-Type: application/json; charset=UTF-8');
         echo safe_json_encode(['ok' => true, 'id' => (int)$rtRow['id'], 'resume_text' => trim((string)($rtRow['resume_text'] ?? ''))]);
+        exit;
+    } elseif ($postAction === 'dashboard-job-submissions') {
+        // PERF-07: the Recruiter / HR dashboard "Submissions Details" modal loads one job's list when it opens.
+        // Same scope as the dashboard: resumes the user uploaded, or any resume on a job assigned to the user.
+        require_login();
+        $dsUid = (int)(current_user()['id'] ?? 0);
+        $dsSrc = (int)($_POST['source_material_id'] ?? 0);
+        $dsStmt = db()->prepare('SELECT r.id, r.candidate_name, r.candidate_email, r.filename, r.screening_status, r.assessment_status, r.screening_notes, r.created_at, ' . latest_match_score_sql('r') . ' AS match_score FROM candidate_resumes r WHERE r.source_material_id = ? AND ' . resume_submitted_sql('r') . ' AND (r.uploaded_by_user_id = ? OR EXISTS (SELECT 1 FROM jd_assignments ja WHERE ja.source_material_id = r.source_material_id AND ja.assigned_to_user_id = ?)) ORDER BY r.id DESC');
+        $dsStmt->execute([$dsSrc, $dsUid, $dsUid]);
+        $dsItems = [];
+        foreach ($dsStmt->fetchAll() as $js) {
+            $scrSt = trim((string)($js['screening_status'] ?? 'Pending')) ?: 'Pending';
+            $dsItems[] = [
+                'candidate_name' => trim((string)($js['candidate_name'] ?? '')) ?: (trim((string)($js['filename'] ?? '')) ?: 'Candidate #' . (int)$js['id']),
+                'candidate_email' => trim((string)($js['candidate_email'] ?? '')),
+                'filename' => trim((string)($js['filename'] ?? '')),
+                'match_score' => $js['match_score'] !== null ? round((float)$js['match_score'], 1) : null,
+                'screening_status' => $scrSt,
+                'assessment_status' => trim((string)($js['assessment_status'] ?? 'Pending')) ?: 'Pending',
+                'is_shortlisted' => in_array(strtolower($scrSt), ['shortlisted', 'resume shortlisted'], true),
+                'notes' => trim((string)($js['screening_notes'] ?? '')),
+                'created_at' => trim((string)($js['created_at'] ?? '')),
+                'id' => (int)$js['id'],
+            ];
+        }
+        header('Content-Type: application/json; charset=UTF-8');
+        echo safe_json_encode(['ok' => true, 'source_material_id' => $dsSrc, 'candidates' => $dsItems]);
         exit;
     } elseif ($postAction === 'job-resumes-list') {
         // PERF-02: the "View uploaded resumes" modal loads one job's list (without resume text) when it opens.
@@ -12459,16 +12516,40 @@ function render_recruiter_hr_dashboard(PDO $db, int $uid): void {
         $where[] = 'r.assessment_status = ?';
         $params[] = $filterAssess;
     }
+    $lsx = latest_match_score_sql('r'); // PERF-07: the same value as m.match_score, usable without the m join
     if ($filterQual === 'qualified') {
-        $where[] = "(LOWER(COALESCE(r.screening_status,'')) != 'rejected' AND (m.match_score IS NULL OR m.match_score > 50))";
+        $where[] = "(LOWER(COALESCE(r.screening_status,'')) != 'rejected' AND ($lsx IS NULL OR $lsx > " . (float)MATCH_PASS_PCT . "))";
     } elseif ($filterQual === 'rejected') {
-        $where[] = "(LOWER(COALESCE(r.screening_status,'')) = 'rejected' OR m.match_score <= 50)";
+        $where[] = "(LOWER(COALESCE(r.screening_status,'')) = 'rejected' OR $lsx <= " . (float)MATCH_PASS_PCT . ")";
     }
 
     $subSql = 'SELECT r.*, j.role_or_topic, j.extracted_text AS jd_extracted_text, m.id AS latest_match_id, m.match_score, m.base_match_score, m.linkedin_penalty, m.score_breakdown, m.matched_skills, m.skill_gaps, m.seniority_assessment, i.id AS invitation_id, i.evaluation_report_id, i.status AS invitation_status FROM candidate_resumes r JOIN jd_uploads j ON j.id = r.source_material_id LEFT JOIN job_match_results m ON m.id = (SELECT MAX(id) FROM job_match_results WHERE candidate_resume_id = r.id) LEFT JOIN assessment_invitations i ON i.id = (SELECT MAX(id) FROM assessment_invitations WHERE candidate_resume_id = r.id) WHERE ' . implode(' AND ', $where) . ' ORDER BY r.id DESC';
-    $subStmt = $db->prepare($subSql);
-    $subStmt->execute($params);
-    $subRows = $subStmt->fetchAll();
+    // PERF-07: only the Qualified / Rejected page on screen needs full rows (resume text, match details). Every row
+    // is first read from covering indexes (status columns and latest score), then the visible page is loaded in full.
+    // A search (cq) matches names and emails, so it keeps reading full rows.
+    $subSuffix = ' WHERE ' . implode(' AND ', $where) . ' ORDER BY r.id DESC';
+    if (trim((string)($_GET['cq'] ?? '')) !== '' || !str_ends_with($subSql, $subSuffix)) {
+        $subStmt = $db->prepare($subSql);
+        $subStmt->execute($params);
+        $subRows = $subStmt->fetchAll();
+    } else {
+        $subStmt = $db->prepare('SELECT r.id, r.source_material_id, r.uploaded_by_user_id, r.screening_status, r.assessment_status, r.is_deleted_from_match, r.is_bulk_upload, ' . latest_match_score_sql('r') . ' AS match_score FROM candidate_resumes r JOIN jd_uploads j ON j.id = r.source_material_id' . $subSuffix);
+        $subStmt->execute($params);
+        $subRows = $subStmt->fetchAll();
+        $subVisIds = array_values(array_unique(array_map(static fn(array $vr): int => (int)$vr['id'], qualification_lists_visible_rows($subRows))));
+        if ($subVisIds) {
+            $fullStmt = $db->query(substr($subSql, 0, strlen($subSql) - strlen($subSuffix)) . ' WHERE r.id IN (' . implode(',', $subVisIds) . ')');
+            $subFull = [];
+            foreach ($fullStmt->fetchAll() as $fr) {
+                $subFull[(int)$fr['id']] = $fr;
+            }
+            foreach ($subRows as $sk => $sr) {
+                if (isset($subFull[(int)$sr['id']])) {
+                    $subRows[$sk] = $subFull[(int)$sr['id']];
+                }
+            }
+        }
+    }
 
     if (!$assignedJobs) {
         echo '<div id="emptyAssignedJobsPlaceholder" class="panel" style="text-align:center;padding:38px 24px">';
@@ -12565,39 +12646,8 @@ function render_recruiter_hr_dashboard(PDO $db, int $uid): void {
                 'reference_skills' => $extraJdSkills,
             ];
             $sla = compute_assignment_sla($aj);
-            $jobSubs = $subsBySource[$sid] ?? [];
-            $dedupSubs = [];
-            foreach ($jobSubs as $jsRow) {
-                $cEmailKey = strtolower(trim((string)($jsRow['candidate_email'] ?? '')));
-                $cNameKey = strtolower(trim((string)($jsRow['candidate_name'] ?? '')));
-                // REC-07: every submitted resume counts once (duplicates are refused at upload); removed resumes do not count.
-                if (!resume_counts_as_submitted($jsRow)) continue;
-                $cKey = 'id:' . (int)$jsRow['id'];
-                if (!isset($dedupSubs[$cKey])) {
-                    $dedupSubs[$cKey] = $jsRow;
-                }
-            }
-            $mergedJobSubs = array_values($dedupSubs);
-            $mergedSubItems = [];
-            foreach ($mergedJobSubs as $js) {
-                $fullResumeText = trim((string)($js['resume_text'] ?? ''));
-                $scrSt = trim((string)($js['screening_status'] ?? 'Pending')) ?: 'Pending';
-                $assSt = trim((string)($js['assessment_status'] ?? 'Pending')) ?: 'Pending';
-                $mergedSubItems[] = [
-                    'candidate_name' => trim((string)($js['candidate_name'] ?? '')) ?: (trim((string)($js['filename'] ?? '')) ?: 'Candidate #' . (int)$js['id']),
-                    'candidate_email' => trim((string)($js['candidate_email'] ?? '')),
-                    'filename' => trim((string)($js['filename'] ?? '')),
-                    'match_score' => $js['match_score'] !== null ? round((float)$js['match_score'], 1) : null,
-                    'screening_status' => $scrSt,
-                    'assessment_status' => $assSt,
-                    'is_shortlisted' => in_array(strtolower($scrSt), ['shortlisted', 'resume shortlisted'], true),
-                    'notes' => trim((string)($js['screening_notes'] ?? '')),
-                    'created_at' => trim((string)($js['created_at'] ?? '')),
-                    'id' => (int)$js['id'],
-                    'preview_text' => mb_strlen($fullResumeText) > 300 ? rtrim(mb_substr($fullResumeText, 0, 300)) . '…' : $fullResumeText,
-                    'preview_truncated' => mb_strlen($fullResumeText) > 300,
-                ];
-            }
+            // PERF-07: no per-resume data is embedded here. The "SLA / Status & Resumes" modal has no button that opens
+            // it, and the Submissions modal loads its list when opened (dashboard-job-submissions).
             $mergedSubCount = (int)($dashCounts['per_job'][$sid] ?? 0); // REC-07: same rule as the KPIs (filters do not change it)
             $recSlaResumesPayload[$sid] = [
                 'job_ref_code' => $info['job_ref_code'],
@@ -12609,12 +12659,10 @@ function render_recruiter_hr_dashboard(PDO $db, int $uid): void {
                 'due_at' => (string)($sla['due_at'] ?? ($aj['due_at'] ?? '')),
                 'assigned_at' => (string)($aj['assigned_at'] ?? ''),
                 'uploaded_count' => $mergedSubCount,
-                'resumes' => $mergedSubItems,
             ];
             $recSubmissionsPayload[$sid] = [
                 'role' => $info['role'],
                 'total_count' => $mergedSubCount,
-                'candidates' => array_map(static fn(array $it): array => array_diff_key($it, ['preview_text' => 1, 'preview_truncated' => 1]), $mergedSubItems),
             ];
             $hasUploadedJdFile = trim((string)($aj['jd_file_path'] ?? '')) !== '';
             $skillsBadgesHtml = '';
@@ -12649,7 +12697,7 @@ function render_recruiter_hr_dashboard(PDO $db, int $uid): void {
         echo '<div class="modal-dialog" style="width:min(840px,100%)"><div class="modal-header"><div><h3 id="recSubModalTitle" style="margin:0;font-weight:700;color:#0f172a">Submissions Details</h3><div id="recSubModalMeta" class="muted small" style="margin-top:2px"></div></div><button type="button" class="modal-close" onclick="closeRecSubmissionsModal()" aria-label="Close">&times;</button></div>';
         echo '<div class="modal-body" id="recSubModalBody" style="background:#f8fafc"></div>';
         echo '<div class="modal-footer"><button type="button" class="secondary btn-sm" onclick="closeRecSubmissionsModal()">Close</button></div></div></div>';
-        echo '<script>function recLoadFullResume(btn,id){var box=btn.previousElementSibling;if(!box)return;btn.disabled=true;btn.textContent="Loading...";var fd=new FormData();fd.append("_csrf",'.safe_json_encode(csrf_token(), '""').');fd.append("_action","resume-preview-text");fd.append("resume_id",String(id));fetch('.safe_json_encode(route_url('dashboard'), '""').',{method:"POST",body:fd,credentials:"same-origin",headers:{"Accept":"application/json"}}).then(function(r){return r.json();}).then(function(j){if(j&&j.ok){box.textContent=j.resume_text||"Resume text preview unavailable.";btn.remove();}else{btn.disabled=false;btn.textContent="Show full resume";}}).catch(function(){btn.disabled=false;btn.textContent="Show full resume";});}const recDimsMap='.safe_json_encode($recDimsPayload, '{}').';const recSlaResumesMap='.safe_json_encode($recSlaResumesPayload, '{}').';const recSubmissionsMap='.safe_json_encode($recSubmissionsPayload, '{}').';function rdEsc(v){return String(v??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}function closeRecDimensionsModal(){var m=document.getElementById("recDimensionsModal");if(m)m.classList.remove("open");}function openRecDimensionsModal(sid){var d=recDimsMap[String(sid)]||recDimsMap[sid];var title=document.getElementById("recDimsModalTitle"),body=document.getElementById("recDimsModalBody");if(!d||!body)return;var dims=Array.isArray(d.dimensions)?d.dimensions:[];var allSkills=Array.isArray(d.all_skills)?d.all_skills:[];var refs=Array.isArray(d.reference_skills)?d.reference_skills:[];var totalCnt=Number(d.total_skills_count||allSkills.length||0);if(title)title.textContent=d.role+" — Dimensions & Skills Guide";var html=\'<div class="jd-popup-section" style="background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px;margin-bottom:14px"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px"><strong class="jd-popup-title" style="margin:0;color:#2e2a5b">All Required Skills (\'+totalCnt+\')</strong><span class="badge">\'+dims.length+\' Evaluation Dimensions (100% Total)</span></div><p class="muted small" style="margin:0 0 8px">These are the exact \'+totalCnt+\' skills counted in your Assigned Jobs table. Evaluation Dimensions group these core skills with weightages to score candidate assessments fairly.</p>\'+(allSkills.length?\'<div style="display:flex;flex-wrap:wrap;gap:6px">\'+allSkills.map(function(s){return \'<span class="chip">\'+rdEsc(s)+\'</span>\';}).join(" ")+\'</div>\':\'<span class="muted small">No skills listed yet.</span>\')+\'</div>\';if(!dims.length){html+=\'<p class="muted">No dimensions configured for this job.</p>\';}else{dims.forEach(function(dim,idx){var skills=Array.isArray(dim.skills)?dim.skills:[];var dimDesc=String(dim.description||"").trim();var dimRows=skills.map(function(sk){var isObj=sk&&typeof sk==="object";var sName=isObj?(sk.name||""):String(sk||"");if(!sName)return "";var sProf=isObj&&sk.proficiency?String(sk.proficiency):"";var sImp=isObj&&sk.importance?String(sk.importance):"";var sWt=(isObj&&sk.weight)?(sk.weight+"% of dimension"):"";var sDesc=isObj&&sk.description?String(sk.description):"";var meta=[sProf?("Level: "+sProf):"",sImp?("Priority: "+sImp):"",sWt].filter(Boolean).join(" · ");return \'<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;margin-top:6px"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><strong style="font-size:13px;color:#0f172a">\'+rdEsc(sName)+\'</strong>\'+(meta?\'<span class="muted small" style="font-weight:600">\'+rdEsc(meta)+\'</span>\':"")+\'</div>\'+(sDesc?\'<div class="muted small" style="margin-top:3px;line-height:1.4">\'+rdEsc(sDesc)+\'</div>\':"")+\'</div>\';}).filter(Boolean).join("");html+=\'<div class="jd-popup-section" style="background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px;margin-bottom:10px"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><strong class="jd-popup-title" style="margin:0">\'+(idx+1)+\'. \'+rdEsc(dim.name||"Dimension")+\'</strong><span class="badge">\'+Number(dim.weight||0)+\'% of Assessment Score</span></div>\'+(dimDesc?\'<p class="muted small" style="margin:4px 0 6px;line-height:1.4">\'+rdEsc(dimDesc)+\'</p>\':"")+(dimRows||\'<p class="muted small" style="margin:6px 0 0">Evaluated dynamically from the Job Description.</p>\')+\'</div>\';});}if(refs.length){html+=\'<div class="jd-popup-section" style="background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px"><strong class="jd-popup-title" style="color:#2e2a5b">Additional Technical Skills from Job Description (\'+refs.length+\')</strong><p class="muted small" style="margin:2px 0 8px">These skills were extracted directly from the Job Description text and are checked during resume Job Match screening.</p><div style="display:flex;flex-wrap:wrap;gap:6px">\'+refs.map(function(r){return \'<span class="chip">\'+rdEsc(r)+\'</span>\';}).join(" ")+\'</div></div>\';}body.innerHTML=html;document.getElementById("recDimensionsModal").classList.add("open");}function closeRecSlaResumesModal(){var m=document.getElementById("recSlaResumesModal");if(m)m.classList.remove("open");}function openRecSlaResumesModal(sid){var d=recSlaResumesMap[String(sid)]||recSlaResumesMap[sid];var title=document.getElementById("recSlaModalTitle"),meta=document.getElementById("recSlaModalMeta"),body=document.getElementById("recSlaModalBody");if(!d||!body)return;if(title)title.textContent=(d.job_ref_code?d.job_ref_code+" — ":"")+d.role+" — SLA / Status & Resumes Uploaded";if(meta)meta.textContent="SLA Status: "+(d.sla_status||"Open")+(d.sla_detail?(" · "+d.sla_detail):"")+(d.due_date?(" · Due: "+d.due_date):"")+" · "+Number(d.uploaded_count||0)+" candidate(s)";var toneStyle=(d.sla_tone==="red")?"background:#fee4e2!important;color:#b91c1c!important":((d.sla_tone==="amber")?"background:#fef3c7!important;color:#92400e!important":((d.sla_tone==="green")?"background:#ecfdf5!important;color:#065f46!important":"background:#eff6ff!important;color:#1d4ed8!important"));var slaBox=\'<div class="jd-popup-terms" style="margin-bottom:14px"><div class="jd-popup-term-box"><strong>SLA / Status</strong><span class="badge" style="\'+toneStyle+\'">\'+rdEsc(d.sla_status||"Open")+\'</span></div>\'+(d.sla_detail?\'<div class="jd-popup-term-box"><strong>Details</strong><span>\'+rdEsc(d.sla_detail)+\'</span></div>\':\'\')+(d.assigned_at?\'<div class="jd-popup-term-box"><strong>Assigned At</strong><span>\'+rdEsc(d.assigned_at)+\'</span></div>\':\'\')+(d.due_date?\'<div class="jd-popup-term-box"><strong>Due Date</strong><span>\'+rdEsc(d.due_date)+\'</span></div>\':\'\')+\'<div class="jd-popup-term-box"><strong>Resumes Uploaded</strong><span>\'+Number(d.uploaded_count||0)+\'</span></div></div>\';var items=Array.isArray(d.resumes)?d.resumes:[];var html=slaBox;if(!items.length){html+=\'<p class="muted">No candidate resumes uploaded yet for this job role.</p>\';}else{items.forEach(function(item){var scoreTxt=item.match_score!==null?(item.match_score+"% match"):"Not scored";html+=\'<div class="jd-popup-section" style="background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:14px;margin-bottom:12px">\';html+=\'<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap"><div><strong>\'+rdEsc(item.candidate_name)+\'</strong>\'+(item.candidate_email?\' <span class="muted small">&lt;\'+rdEsc(item.candidate_email)+\'&gt;</span>\':"")+(item.filename?\'<div class="muted small" style="margin-top:2px">File: \'+rdEsc(item.filename)+\'</div>\':"")+\'</div><div class="table-actions"><span class="badge">\'+rdEsc(scoreTxt)+\'</span><span class="badge">\'+rdEsc(item.screening_status)+\'</span><span class="badge">\'+rdEsc(item.assessment_status)+\'</span></div></div>\';html+=\'<div class="small" style="margin-top:10px;line-height:1.6;background:#f8fafc;padding:12px 14px;border-radius:8px;border:1px solid #e2e8f0;color:#1e293b;white-space:pre-wrap;max-height:360px;overflow-y:auto">\'+(item.preview_text?rdEsc(item.preview_text):"Resume text preview unavailable.")+\'</div>\'+(item.preview_truncated?\'<button type="button" class="secondary btn-sm" style="margin-top:6px" onclick="recLoadFullResume(this,\'+Number(item.id)+\')">Show full resume</button>\':"")+\'</div>\';});}body.innerHTML=html;document.getElementById("recSlaResumesModal").classList.add("open");}function closeRecSubmissionsModal(){var m=document.getElementById("recSubmissionsModal");if(m)m.classList.remove("open");}function renderSubmissionsTableRows(items){if(!items.length)return \'<tr><td colspan="6" class="muted">No candidate records found.</td></tr>\';return items.map(function(c){var sc=c.match_score!==null?(c.match_score+"%"):"—";return \'<tr><td><strong>\'+rdEsc(c.candidate_name)+\'</strong>\'+(c.candidate_email?\'<br><span class="muted small">\'+rdEsc(c.candidate_email)+\'</span>\':"")+\'</td><td><span class="badge">\'+rdEsc(sc)+\'</span></td><td><span class="badge">\'+rdEsc(c.screening_status)+\'</span></td><td><span class="badge">\'+rdEsc(c.assessment_status)+\'</span></td><td class="small muted">\'+(c.notes?rdEsc(c.notes):"&mdash;")+\'</td><td class="small">\'+rdEsc(c.created_at||"")+\'</td></tr>\';}).join("");}function openRecSubmissionsModal(sid){var d=recSubmissionsMap[String(sid)]||recSubmissionsMap[sid];var title=document.getElementById("recSubModalTitle"),meta=document.getElementById("recSubModalMeta"),body=document.getElementById("recSubModalBody");if(!d||!body)return;var items=Array.isArray(d.candidates)?d.candidates:[];if(title)title.textContent=d.role+" — Submissions Details";if(meta)meta.textContent=items.length+" candidate submission"+(items.length===1?"":"s");var h=\'<div style="overflow-x:auto"><table><tr><th>Candidate</th><th>Match</th><th>Screening Status</th><th>Assessment Status</th><th>Notes</th><th>Date</th></tr>\'+renderSubmissionsTableRows(items)+\'</table></div>\';body.innerHTML=h;document.getElementById("recSubmissionsModal").classList.add("open");}document.addEventListener("keydown",function(e){if(e.key==="Escape"){closeRecDimensionsModal();closeRecSlaResumesModal();closeRecSubmissionsModal();}});</script>';
+        echo '<script>function recLoadFullResume(btn,id){var box=btn.previousElementSibling;if(!box)return;btn.disabled=true;btn.textContent="Loading...";var fd=new FormData();fd.append("_csrf",'.safe_json_encode(csrf_token(), '""').');fd.append("_action","resume-preview-text");fd.append("resume_id",String(id));fetch('.safe_json_encode(route_url('dashboard'), '""').',{method:"POST",body:fd,credentials:"same-origin",headers:{"Accept":"application/json"}}).then(function(r){return r.json();}).then(function(j){if(j&&j.ok){box.textContent=j.resume_text||"Resume text preview unavailable.";btn.remove();}else{btn.disabled=false;btn.textContent="Show full resume";}}).catch(function(){btn.disabled=false;btn.textContent="Show full resume";});}const recDimsMap='.safe_json_encode($recDimsPayload, '{}').';const recSlaResumesMap='.safe_json_encode($recSlaResumesPayload, '{}').';const recSubmissionsMap='.safe_json_encode($recSubmissionsPayload, '{}').';function rdEsc(v){return String(v??"").replace(/&/g,"&amp;").replace(/</g,"&lt;").replace(/>/g,"&gt;").replace(/"/g,"&quot;");}function closeRecDimensionsModal(){var m=document.getElementById("recDimensionsModal");if(m)m.classList.remove("open");}function openRecDimensionsModal(sid){var d=recDimsMap[String(sid)]||recDimsMap[sid];var title=document.getElementById("recDimsModalTitle"),body=document.getElementById("recDimsModalBody");if(!d||!body)return;var dims=Array.isArray(d.dimensions)?d.dimensions:[];var allSkills=Array.isArray(d.all_skills)?d.all_skills:[];var refs=Array.isArray(d.reference_skills)?d.reference_skills:[];var totalCnt=Number(d.total_skills_count||allSkills.length||0);if(title)title.textContent=d.role+" — Dimensions & Skills Guide";var html=\'<div class="jd-popup-section" style="background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px;margin-bottom:14px"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px"><strong class="jd-popup-title" style="margin:0;color:#2e2a5b">All Required Skills (\'+totalCnt+\')</strong><span class="badge">\'+dims.length+\' Evaluation Dimensions (100% Total)</span></div><p class="muted small" style="margin:0 0 8px">These are the exact \'+totalCnt+\' skills counted in your Assigned Jobs table. Evaluation Dimensions group these core skills with weightages to score candidate assessments fairly.</p>\'+(allSkills.length?\'<div style="display:flex;flex-wrap:wrap;gap:6px">\'+allSkills.map(function(s){return \'<span class="chip">\'+rdEsc(s)+\'</span>\';}).join(" ")+\'</div>\':\'<span class="muted small">No skills listed yet.</span>\')+\'</div>\';if(!dims.length){html+=\'<p class="muted">No dimensions configured for this job.</p>\';}else{dims.forEach(function(dim,idx){var skills=Array.isArray(dim.skills)?dim.skills:[];var dimDesc=String(dim.description||"").trim();var dimRows=skills.map(function(sk){var isObj=sk&&typeof sk==="object";var sName=isObj?(sk.name||""):String(sk||"");if(!sName)return "";var sProf=isObj&&sk.proficiency?String(sk.proficiency):"";var sImp=isObj&&sk.importance?String(sk.importance):"";var sWt=(isObj&&sk.weight)?(sk.weight+"% of dimension"):"";var sDesc=isObj&&sk.description?String(sk.description):"";var meta=[sProf?("Level: "+sProf):"",sImp?("Priority: "+sImp):"",sWt].filter(Boolean).join(" · ");return \'<div style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:8px 10px;margin-top:6px"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><strong style="font-size:13px;color:#0f172a">\'+rdEsc(sName)+\'</strong>\'+(meta?\'<span class="muted small" style="font-weight:600">\'+rdEsc(meta)+\'</span>\':"")+\'</div>\'+(sDesc?\'<div class="muted small" style="margin-top:3px;line-height:1.4">\'+rdEsc(sDesc)+\'</div>\':"")+\'</div>\';}).filter(Boolean).join("");html+=\'<div class="jd-popup-section" style="background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px;margin-bottom:10px"><div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap"><strong class="jd-popup-title" style="margin:0">\'+(idx+1)+\'. \'+rdEsc(dim.name||"Dimension")+\'</strong><span class="badge">\'+Number(dim.weight||0)+\'% of Assessment Score</span></div>\'+(dimDesc?\'<p class="muted small" style="margin:4px 0 6px;line-height:1.4">\'+rdEsc(dimDesc)+\'</p>\':"")+(dimRows||\'<p class="muted small" style="margin:6px 0 0">Evaluated dynamically from the Job Description.</p>\')+\'</div>\';});}if(refs.length){html+=\'<div class="jd-popup-section" style="background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:12px 14px"><strong class="jd-popup-title" style="color:#2e2a5b">Additional Technical Skills from Job Description (\'+refs.length+\')</strong><p class="muted small" style="margin:2px 0 8px">These skills were extracted directly from the Job Description text and are checked during resume Job Match screening.</p><div style="display:flex;flex-wrap:wrap;gap:6px">\'+refs.map(function(r){return \'<span class="chip">\'+rdEsc(r)+\'</span>\';}).join(" ")+\'</div></div>\';}body.innerHTML=html;document.getElementById("recDimensionsModal").classList.add("open");}function closeRecSlaResumesModal(){var m=document.getElementById("recSlaResumesModal");if(m)m.classList.remove("open");}function openRecSlaResumesModal(sid){var d=recSlaResumesMap[String(sid)]||recSlaResumesMap[sid];var title=document.getElementById("recSlaModalTitle"),meta=document.getElementById("recSlaModalMeta"),body=document.getElementById("recSlaModalBody");if(!d||!body)return;if(title)title.textContent=(d.job_ref_code?d.job_ref_code+" — ":"")+d.role+" — SLA / Status & Resumes Uploaded";if(meta)meta.textContent="SLA Status: "+(d.sla_status||"Open")+(d.sla_detail?(" · "+d.sla_detail):"")+(d.due_date?(" · Due: "+d.due_date):"")+" · "+Number(d.uploaded_count||0)+" candidate(s)";var toneStyle=(d.sla_tone==="red")?"background:#fee4e2!important;color:#b91c1c!important":((d.sla_tone==="amber")?"background:#fef3c7!important;color:#92400e!important":((d.sla_tone==="green")?"background:#ecfdf5!important;color:#065f46!important":"background:#eff6ff!important;color:#1d4ed8!important"));var slaBox=\'<div class="jd-popup-terms" style="margin-bottom:14px"><div class="jd-popup-term-box"><strong>SLA / Status</strong><span class="badge" style="\'+toneStyle+\'">\'+rdEsc(d.sla_status||"Open")+\'</span></div>\'+(d.sla_detail?\'<div class="jd-popup-term-box"><strong>Details</strong><span>\'+rdEsc(d.sla_detail)+\'</span></div>\':\'\')+(d.assigned_at?\'<div class="jd-popup-term-box"><strong>Assigned At</strong><span>\'+rdEsc(d.assigned_at)+\'</span></div>\':\'\')+(d.due_date?\'<div class="jd-popup-term-box"><strong>Due Date</strong><span>\'+rdEsc(d.due_date)+\'</span></div>\':\'\')+\'<div class="jd-popup-term-box"><strong>Resumes Uploaded</strong><span>\'+Number(d.uploaded_count||0)+\'</span></div></div>\';var items=Array.isArray(d.resumes)?d.resumes:[];var html=slaBox;if(!items.length){html+=\'<p class="muted">No candidate resumes uploaded yet for this job role.</p>\';}else{items.forEach(function(item){var scoreTxt=item.match_score!==null?(item.match_score+"% match"):"Not scored";html+=\'<div class="jd-popup-section" style="background:#fff;border:1px solid #e2e8f0;border-radius:10px;padding:14px;margin-bottom:12px">\';html+=\'<div style="display:flex;justify-content:space-between;align-items:flex-start;gap:8px;flex-wrap:wrap"><div><strong>\'+rdEsc(item.candidate_name)+\'</strong>\'+(item.candidate_email?\' <span class="muted small">&lt;\'+rdEsc(item.candidate_email)+\'&gt;</span>\':"")+(item.filename?\'<div class="muted small" style="margin-top:2px">File: \'+rdEsc(item.filename)+\'</div>\':"")+\'</div><div class="table-actions"><span class="badge">\'+rdEsc(scoreTxt)+\'</span><span class="badge">\'+rdEsc(item.screening_status)+\'</span><span class="badge">\'+rdEsc(item.assessment_status)+\'</span></div></div>\';html+=\'<div class="small" style="margin-top:10px;line-height:1.6;background:#f8fafc;padding:12px 14px;border-radius:8px;border:1px solid #e2e8f0;color:#1e293b;white-space:pre-wrap;max-height:360px;overflow-y:auto">\'+(item.preview_text?rdEsc(item.preview_text):"Resume text preview unavailable.")+\'</div>\'+(item.preview_truncated?\'<button type="button" class="secondary btn-sm" style="margin-top:6px" onclick="recLoadFullResume(this,\'+Number(item.id)+\')">Show full resume</button>\':"")+\'</div>\';});}body.innerHTML=html;document.getElementById("recSlaResumesModal").classList.add("open");}function closeRecSubmissionsModal(){var m=document.getElementById("recSubmissionsModal");if(m)m.classList.remove("open");}function renderSubmissionsTableRows(items){if(!items.length)return \'<tr><td colspan="6" class="muted">No candidate records found.</td></tr>\';return items.map(function(c){var sc=c.match_score!==null?(c.match_score+"%"):"—";return \'<tr><td><strong>\'+rdEsc(c.candidate_name)+\'</strong>\'+(c.candidate_email?\'<br><span class="muted small">\'+rdEsc(c.candidate_email)+\'</span>\':"")+\'</td><td><span class="badge">\'+rdEsc(sc)+\'</span></td><td><span class="badge">\'+rdEsc(c.screening_status)+\'</span></td><td><span class="badge">\'+rdEsc(c.assessment_status)+\'</span></td><td class="small muted">\'+(c.notes?rdEsc(c.notes):"&mdash;")+\'</td><td class="small">\'+rdEsc(c.created_at||"")+\'</td></tr>\';}).join("");}function openRecSubmissionsModal(sid){var d=recSubmissionsMap[String(sid)]||recSubmissionsMap[sid];var title=document.getElementById("recSubModalTitle"),meta=document.getElementById("recSubModalMeta"),body=document.getElementById("recSubModalBody");if(!d||!body)return;if(!Array.isArray(d.candidates)){if(title)title.textContent=d.role+" — Submissions Details";if(meta)meta.textContent="Loading...";body.innerHTML=\'<p class="muted">Loading submissions...</p>\';document.getElementById("recSubmissionsModal").classList.add("open");if(d.loading)return;d.loading=true;var fd=new FormData();fd.append("_csrf",'.safe_json_encode(csrf_token(), '""').');fd.append("_action","dashboard-job-submissions");fd.append("source_material_id",String(sid));fetch('.safe_json_encode(route_url('dashboard'), '""').',{method:"POST",body:fd,credentials:"same-origin",headers:{"Accept":"application/json"}}).then(function(r){return r.json();}).then(function(j){d.loading=false;if(j&&j.ok&&Array.isArray(j.candidates)){d.candidates=j.candidates;openRecSubmissionsModal(sid);}else{body.innerHTML=\'<p class="field-error" style="display:block">\'+rdEsc((j&&j.message)||"Could not load the submissions. Try again.")+\'</p>\';if(meta)meta.textContent="";}}).catch(function(){d.loading=false;body.innerHTML=\'<p class="field-error" style="display:block">Could not load the submissions. Check your connection and try again.</p>\';if(meta)meta.textContent="";});return;}var items=d.candidates;if(title)title.textContent=d.role+" — Submissions Details";if(meta)meta.textContent=items.length+" candidate submission"+(items.length===1?"":"s");var h=\'<div style="overflow-x:auto"><table><tr><th>Candidate</th><th>Match</th><th>Screening Status</th><th>Assessment Status</th><th>Notes</th><th>Date</th></tr>\'+renderSubmissionsTableRows(items)+\'</table></div>\';body.innerHTML=h;document.getElementById("recSubmissionsModal").classList.add("open");}document.addEventListener("keydown",function(e){if(e.key==="Escape"){closeRecDimensionsModal();closeRecSlaResumesModal();closeRecSubmissionsModal();}});</script>';
     }
 
     $openOnce = !empty($_SESSION['dash_sub_open_once']);
@@ -12983,8 +13031,16 @@ function render_assigned_jobs_table_panel(array $mergedJobs, string $returnTo = 
     }
     if (!$mergedJobs) echo '<tr><td colspan="'.($isAdminView ? 6 : 8).'" class="muted">No job role assignments created yet. Click <strong>+ New Opportunity</strong> to upload a JD, choose a role template, and assign jobs.</td></tr>';
     echo '</tbody></table></div></div>';
-    echo hz_paged_table((string)ob_get_clean(), 'opp');
+    $oppPageHtml = hz_paged_table((string)ob_get_clean(), 'opp');
+    echo $oppPageHtml;
     echo '</section>';
+    // PERF-07: the job pop-ups open only from rows on this page, so only those jobs' data is embedded
+    // (the description was embedded twice for every job, for the view and the edit pop-up).
+    $oppKeep = preg_match_all('#\b(?:openJdDescriptionPopup|openEditJobRoleModal|openAssigneesDetailModal|openJobResumesModal|hzfOpenAssign)\((\d+)#', $oppPageHtml, $oppIdM) ? array_flip(array_map('intval', $oppIdM[1])) : [];
+    $jdInfoPayload = array_intersect_key($jdInfoPayload, $oppKeep);
+    $assigneesByJd = array_intersect_key($assigneesByJd, $oppKeep);
+    $jobEditPayload = array_intersect_key($jobEditPayload, $oppKeep);
+    $jdTitlesById = array_intersect_key($jdTitlesById, $oppKeep);
 
     $resumesByJdPanel = []; // PERF-02: each job's resume list is loaded when its modal opens (job-resumes-list).
     render_jd_description_modal_and_js($jdInfoPayload);
