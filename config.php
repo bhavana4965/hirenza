@@ -269,13 +269,18 @@ function smtp_send_mail(string $toEmail, string $subject, string $body, ?string 
     return true;
 }
 
+/** The database the app uses: DB_NAME from .env when set (hosting panels such as cPanel prefix database names), else the default above. */
+function app_db_name(): string {
+    return app_env('DB_NAME') ?: DB_NAME;
+}
+
 function db(): PDO {
     static $pdo;
     if (!$pdo instanceof PDO) {
         $pdo = new PDO(
-            // DB_HOST / DB_USER / DB_PASS come from .env when set (production uses a dedicated account limited to this database);
+            // DB_HOST / DB_NAME / DB_USER / DB_PASS come from .env when set (production uses a dedicated account limited to this database);
             // without them (e.g. QA copies) the defaults above are used.
-            'mysql:host=' . (app_env('DB_HOST') ?: DB_HOST) . ';dbname=' . DB_NAME . ';charset=utf8mb4',
+            'mysql:host=' . (app_env('DB_HOST') ?: DB_HOST) . ';dbname=' . app_db_name() . ';charset=utf8mb4',
             (app_env('DB_USER') ?: DB_USER),
             (app_env('DB_PASS') ?: DB_PASS),
             [

@@ -61,6 +61,7 @@ The IDs match `docs/UI Review/Hirenza_UI_Issue_Tracker.xlsx`.
 ## Other tools
 
 - `tools/smoke.php <base_url> <db>`: opens every sidebar page for one user of each staff role and reports PHP errors. Read-only; it can also be pointed at live (`http://localhost/talentAssessmentAI talentAssessmentDB`) to check a deploy.
+- `tools/fresh-install.sh [code-dir]`: new-server check. Builds an empty database from `mysql_schema.sql`, opens the app once so it adds the rest of its tables, and compares the result with the live database's structure. The database name comes only from `.env`, as on cPanel hosting. Run it after any change to the schema code.
 - `tools/overflow390.sh [folder] [db]`: phone-width check. Opens every staff page at 390 px in headless Edge and lists pages that scroll sideways.
 
 ## When a test fails

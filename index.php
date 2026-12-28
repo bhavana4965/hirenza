@@ -677,14 +677,20 @@ function extract_pdf_text(string $path): string {
     if ($envBin !== '' && is_file($envBin)) {
         $bins[] = $envBin;
     }
-    $onPath = trim((string)shell_exec('where pdftotext 2>nul'));
+    // pdftotext is optional: shared hosts often disable shell functions (calling one then stops the request), and the
+    // lookup command and null device differ between Windows and Linux. Without it the built-in reader below is used.
+    $canShell = function_exists('shell_exec') && function_exists('exec');
+    if (!$canShell) $bins = [];
+    $isWin = PHP_OS_FAMILY === 'Windows';
+    $nullDev = $isWin ? 'nul' : '/dev/null';
+    $onPath = $canShell ? trim((string)shell_exec($isWin ? 'where pdftotext 2>nul' : 'command -v pdftotext 2>/dev/null')) : '';
     if ($onPath !== '') {
         $bins[] = (string)strtok($onPath, "\r\n");
     }
     foreach ($bins as $bin) {
         $outputFile = tempnam(sys_get_temp_dir(), 'pdf_') ?: '';
         if ($outputFile === '') break;
-        exec('"' . $bin . '" -enc UTF-8 "' . str_replace('"', '\"', $path) . '" "' . str_replace('"', '\"', $outputFile) . '" 2>nul');
+        exec(escapeshellarg($bin) . ' -enc UTF-8 ' . escapeshellarg($path) . ' ' . escapeshellarg($outputFile) . ' 2>' . $nullDev);
         $text = trim((string)@file_get_contents($outputFile));
         @unlink($outputFile);
         if ($text !== '') return $text;
@@ -3068,7 +3074,7 @@ function fixf_resume_lock(PDO $db, int $resumeId): void {
     }
     try {
         $st = $db->prepare('SELECT GET_LOCK(?, 20)');
-        $st->execute([substr('hz_' . DB_NAME . '_res_' . $resumeId, 0, 64)]);
+        $st->execute([substr('hz_' . app_db_name() . '_res_' . $resumeId, 0, 64)]);
         $st->fetchColumn();
     } catch (Throwable $e) {
         error_log('Hirenza resume lock failed: ' . $e->getMessage());
@@ -3081,7 +3087,7 @@ function fixf_resume_unlock(PDO $db, int $resumeId): void {
     }
     try {
         $st = $db->prepare('SELECT RELEASE_LOCK(?)');
-        $st->execute([substr('hz_' . DB_NAME . '_res_' . $resumeId, 0, 64)]);
+        $st->execute([substr('hz_' . app_db_name() . '_res_' . $resumeId, 0, 64)]);
         $st->fetchColumn();
     } catch (Throwable $ignored) {
     }
@@ -5524,6 +5530,7 @@ function ensure_jd_assignment_schema(PDO $db): void {
     $db->exec("CREATE TABLE IF NOT EXISTS onboarding_feedback (
         id INT AUTO_INCREMENT PRIMARY KEY,
         evaluation_report_id INT NOT NULL,
+        cycle_number INT NOT NULL DEFAULT 1,
         source_material_id INT NULL,
         candidate_name VARCHAR(200) NOT NULL,
         candidate_email VARCHAR(200) NULL,
@@ -5538,6 +5545,7 @@ function ensure_jd_assignment_schema(PDO $db): void {
         candidate_feedback TEXT NULL,
         candidate_feedback_at DATETIME NULL,
         overall_status VARCHAR(40) NOT NULL DEFAULT 'Awaiting Feedback',
+        recorded_date DATE NULL,
         next_followup_date DATE NULL,
         am_notes TEXT NULL,
         recorded_by_user_id INT NOT NULL,
@@ -11121,7 +11129,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 foreach ($validEmails as $email) {
                     // Double-submit guard: one request at a time per assessment and address. A repeated request
                     // reuses the open invitation instead of creating a second link and email.
-                    $invLockName = substr('hz_' . DB_NAME . '_inv_' . $invGenId . '_' . md5($email), 0, 64);
+                    $invLockName = substr('hz_' . app_db_name() . '_inv_' . $invGenId . '_' . md5($email), 0, 64);
                     try {
                         $invLk = db()->prepare('SELECT GET_LOCK(?, 20)');
                         $invLk->execute([$invLockName]);
