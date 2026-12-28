@@ -344,23 +344,43 @@ function audit_retention_days(): int {
 /**
  * Delete audit entries older than the retention period, in batches, and record that the purge ran.
  * Entries about a candidate who is still active (evaluation decision Pending or On Hold, or a resume
- * that is not closed) are kept. Returns ['deleted' => int, 'days' => int].
+ * that is not closed) are kept. Returns ['deleted' => int, 'days' => int, 'more' => bool].
+ * PERF-04: the active report/resume ids are read once; old entries are read 30 days at a time through the
+ * (created_at, entity_type, entity_id) index and deleted by primary key, 1000 per statement. With $timeBudget > 0
+ * (seconds) it stops after about that long and returns more=true when entries remain (web "Run purge now");
+ * 0 = run to the end (scheduled CLI job).
  */
-function purge_audit_log(PDO $pdo, string $trigger, ?int $actorId = null): array {
+function purge_audit_log(PDO $pdo, string $trigger, ?int $actorId = null, float $timeBudget = 0.0): array {
     $days = audit_retention_days();
-    $sql = "DELETE FROM audit_log
-        WHERE created_at < NOW() - INTERVAL {$days} DAY
-          AND NOT (entity_type = 'evaluation_report' AND EXISTS (
-                SELECT 1 FROM candidate_evaluation_reports r WHERE r.id = audit_log.entity_id AND r.onboarding_decision IN ('pending','on_hold')))
-          AND NOT (entity_type = 'candidate_resume' AND EXISTS (
-                SELECT 1 FROM candidate_resumes cr WHERE cr.id = audit_log.entity_id AND cr.screening_status NOT IN ('Rejected','Offer Declined','Disqualified')))
-        LIMIT 5000";
+    $started = microtime(true);
+    $cutoff = (string)$pdo->query("SELECT NOW() - INTERVAL {$days} DAY")->fetchColumn();
+    $activeReports = array_flip(array_map('intval', $pdo->query("SELECT id FROM candidate_evaluation_reports WHERE onboarding_decision IN ('pending','on_hold')")->fetchAll(PDO::FETCH_COLUMN)));
+    $activeResumes = array_flip(array_map('intval', $pdo->query("SELECT id FROM candidate_resumes WHERE screening_status NOT IN ('Rejected','Offer Declined','Disqualified')")->fetchAll(PDO::FETCH_COLUMN)));
+    $from = (string)$pdo->query('SELECT MIN(created_at) FROM audit_log')->fetchColumn();
+    $pick = $pdo->prepare('SELECT id, entity_type, entity_id FROM audit_log WHERE created_at >= ? AND created_at < ?');
     $deleted = 0;
-    do {
-        $batch = $pdo->exec($sql);
-        $deleted += (int)$batch;
-    } while ($batch === 5000);
+    $more = false;
+    while ($from !== '' && $from < $cutoff && !$more) {
+        $to = min($cutoff, date('Y-m-d H:i:s', (int)strtotime($from . ' +30 days')));
+        $pick->execute([$from, $to]);
+        $ids = [];
+        foreach ($pick->fetchAll(PDO::FETCH_NUM) as [$id, $type, $eid]) {
+            $eid = (int)$eid;
+            if (($type === 'evaluation_report' && isset($activeReports[$eid])) || ($type === 'candidate_resume' && isset($activeResumes[$eid]))) {
+                continue;
+            }
+            $ids[] = (int)$id;
+        }
+        foreach (array_chunk($ids, 1000) as $chunk) {
+            $deleted += (int)$pdo->exec('DELETE FROM audit_log WHERE id IN (' . implode(',', $chunk) . ')');
+            if ($timeBudget > 0 && (microtime(true) - $started) >= $timeBudget) {
+                $more = true;
+                break;
+            }
+        }
+        $from = $to;
+    }
     $pdo->prepare("INSERT INTO audit_log (actor_user_id, action, entity_type, details) VALUES (?, 'audit_log_purged', 'audit_log', ?)")
-        ->execute([$actorId, json_encode(['deleted' => $deleted, 'retention_days' => $days, 'trigger' => $trigger])]);
-    return ['deleted' => $deleted, 'days' => $days];
+        ->execute([$actorId, json_encode(['deleted' => $deleted, 'retention_days' => $days, 'trigger' => $trigger] + ($more ? ['more_remaining' => true] : []))]);
+    return ['deleted' => $deleted, 'days' => $days, 'more' => $more];
 }
