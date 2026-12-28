@@ -1,0 +1,9 @@
+# FILE-12 (Group O): profile pictures are linked directly. Serve only image files, and tell browsers
+# not to guess another content type from the bytes (the app checks and re-encodes uploads as well).
+Options -Indexes
+<IfModule mod_headers.c>
+    Header always set X-Content-Type-Options "nosniff"
+</IfModule>
+<If "%{REQUEST_URI} !~ m#/[^/]+\.(png|jpe?g|gif|webp)$#i">
+    Require all denied
+</If>

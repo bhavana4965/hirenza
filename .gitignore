@@ -16,6 +16,10 @@ out/
 *.db
 *.sqlite3
 uploads/*
+!uploads/.htaccess
+!uploads/profiles/
+uploads/profiles/*
+!uploads/profiles/.htaccess
 exports/*
 !.gitkeep
 

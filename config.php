@@ -29,6 +29,25 @@ function app_env(string $key, string $default = ''): string {
     return $dotEnv[$key] ?? $default;
 }
 
+/**
+ * CONC-15: business time zone (APP_TIMEZONE in .env, default Asia/Kolkata). PHP uses it for every date, and each
+ * database connection uses the same zone's current UTC offset, so NOW() in SQL and date() in PHP read the same clock.
+ */
+function app_timezone(): string {
+    static $tz;
+    if ($tz === null) {
+        $tz = app_env('APP_TIMEZONE', 'Asia/Kolkata');
+        try {
+            new DateTimeZone($tz);
+        } catch (Throwable $e) {
+            error_log("Hirenza: APP_TIMEZONE '" . substr($tz, 0, 60) . "' is not a valid time zone; using Asia/Kolkata.");
+            $tz = 'Asia/Kolkata';
+        }
+    }
+    return $tz;
+}
+date_default_timezone_set(app_timezone());
+
 // Optional fallback SMTP constants (or set SMTP_HOST / SMTP_PORT / SMTP_USER / SMTP_PASS in .env)
 const SMTP_HOST = '';
 const SMTP_PORT = 587;
@@ -263,6 +282,8 @@ function db(): PDO {
                 PDO::ATTR_EMULATE_PREPARES => false,
             ]
         );
+        // CONC-15: the database session uses the business time zone's current offset (computed by PHP, so DST zones work).
+        $pdo->exec("SET time_zone = '" . date('P') . "'");
     }
     return $pdo;
 }
@@ -334,28 +355,35 @@ function role_allows(array $roles): bool {
 
 /**
  * Audit log retention (BA-Q9). Days to keep audit entries: AUDIT_RETENTION_DAYS in .env, default 730 (2 years).
- * Values below 30 or not a whole number are ignored and the default is used.
+ * CONC-14: only a whole number from 30 to 3650 is used; any other value is ignored and 730 is used instead.
  */
 function audit_retention_days(): int {
+    return audit_retention_ignored_value() === null ? (int)trim(app_env('AUDIT_RETENTION_DAYS', '730')) : 730;
+}
+
+/** CONC-14: the configured AUDIT_RETENTION_DAYS value when it is not a whole number from 30 to 3650 (so it is ignored), else null. */
+function audit_retention_ignored_value(): ?string {
     $v = trim(app_env('AUDIT_RETENTION_DAYS', '730'));
-    return (ctype_digit($v) && (int)$v >= 30) ? (int)$v : 730;
+    return (ctype_digit($v) && strlen($v) <= 4 && (int)$v >= 30 && (int)$v <= 3650) ? null : $v;
 }
 
 /**
  * Delete audit entries older than the retention period, in batches, and record that the purge ran.
  * Entries about a candidate who is still active (evaluation decision Pending or On Hold, or a resume
- * that is not closed) are kept. Returns ['deleted' => int, 'days' => int, 'more' => bool].
+ * that is not closed) are kept. CONC-16: an onboarded candidate's process is closed, so the entries about their resume
+ * are purged like their evaluation report entries. Returns ['deleted' => int, 'days' => int, 'more' => bool].
+ * CONC-14: $ignoredSetting = the AUDIT_RETENTION_DAYS value that was ignored (audit_retention_ignored_value()), logged in the run.
  * PERF-04: the active report/resume ids are read once; old entries are read 30 days at a time through the
  * (created_at, entity_type, entity_id) index and deleted by primary key, 1000 per statement. With $timeBudget > 0
  * (seconds) it stops after about that long and returns more=true when entries remain (web "Run purge now");
  * 0 = run to the end (scheduled CLI job).
  */
-function purge_audit_log(PDO $pdo, string $trigger, ?int $actorId = null, float $timeBudget = 0.0): array {
+function purge_audit_log(PDO $pdo, string $trigger, ?int $actorId = null, float $timeBudget = 0.0, ?string $ignoredSetting = null): array {
     $days = audit_retention_days();
     $started = microtime(true);
     $cutoff = (string)$pdo->query("SELECT NOW() - INTERVAL {$days} DAY")->fetchColumn();
     $activeReports = array_flip(array_map('intval', $pdo->query("SELECT id FROM candidate_evaluation_reports WHERE onboarding_decision IN ('pending','on_hold')")->fetchAll(PDO::FETCH_COLUMN)));
-    $activeResumes = array_flip(array_map('intval', $pdo->query("SELECT id FROM candidate_resumes WHERE screening_status NOT IN ('Rejected','Offer Declined','Disqualified')")->fetchAll(PDO::FETCH_COLUMN)));
+    $activeResumes = array_flip(array_map('intval', $pdo->query("SELECT cr.id FROM candidate_resumes cr WHERE cr.screening_status NOT IN ('Rejected','Offer Declined','Disqualified') AND NOT EXISTS (SELECT 1 FROM assessment_invitations ai JOIN candidate_evaluation_reports er ON er.id=ai.evaluation_report_id WHERE ai.candidate_resume_id=cr.id AND (er.is_onboarded=1 OR er.onboarding_decision='onboarded'))")->fetchAll(PDO::FETCH_COLUMN)));
     $from = (string)$pdo->query('SELECT MIN(created_at) FROM audit_log')->fetchColumn();
     $pick = $pdo->prepare('SELECT id, entity_type, entity_id FROM audit_log WHERE created_at >= ? AND created_at < ?');
     $deleted = 0;
@@ -380,7 +408,17 @@ function purge_audit_log(PDO $pdo, string $trigger, ?int $actorId = null, float 
         }
         $from = $to;
     }
-    $pdo->prepare("INSERT INTO audit_log (actor_user_id, action, entity_type, details) VALUES (?, 'audit_log_purged', 'audit_log', ?)")
-        ->execute([$actorId, json_encode(['deleted' => $deleted, 'retention_days' => $days, 'trigger' => $trigger] + ($more ? ['more_remaining' => true] : []))]);
+    $actorRole = null;
+    if ($actorId) {
+        $roleSt = $pdo->prepare('SELECT role FROM users WHERE id=?');
+        $roleSt->execute([$actorId]);
+        $actorRole = $roleSt->fetchColumn() ?: null;
+    }
+    $runDetails = ['deleted' => $deleted, 'retention_days' => $days, 'trigger' => $trigger] + ($more ? ['more_remaining' => true] : []);
+    if ($ignoredSetting !== null) {
+        $runDetails['warning'] = "configured value '" . substr($ignoredSetting, 0, 40) . "' ignored, {$days} days used";
+    }
+    $pdo->prepare("INSERT INTO audit_log (actor_user_id, actor_role, action, entity_type, details) VALUES (?, ?, 'audit_log_purged', 'audit_log', ?)")
+        ->execute([$actorId, $actorRole, json_encode($runDetails, JSON_UNESCAPED_UNICODE | JSON_INVALID_UTF8_SUBSTITUTE)]);
     return ['deleted' => $deleted, 'days' => $days, 'more' => $more];
 }

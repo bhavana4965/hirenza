@@ -35,8 +35,11 @@
         (document.head || document.documentElement).appendChild(st);
     })();
 
+    var PLURAL_SPECIAL = {"submitted by": "Submitters", "assigned by": "Assigners", "assigned to": "Assignees"};
     function plural(label) {
         var l = norm(label);
+        if (Object.prototype.hasOwnProperty.call(PLURAL_SPECIAL, l.toLowerCase())) return PLURAL_SPECIAL[l.toLowerCase()];
+        if (/\s(by|to)$/i.test(l)) return l;
         if (/status$/i.test(l)) return l + "es";
         if (/(s|ed)$/i.test(l)) return l;
         if (/[^aeiou]y$/i.test(l)) return l.slice(0, -1) + "ies";
