@@ -1,0 +1,72 @@
+# Hirenza automated tests
+
+These suites check the fixes made in the December 2026 review rounds, plus a 104-check regression suite covering the main workflows. They run against an **isolated QA copy** of the app, never against the live site or the live database.
+
+## What you need
+
+- XAMPP in `C:\xampp` (Apache and MySQL running). The scripts use `C:/xampp/php/php.exe`, `C:/xampp/mysql/bin` and the session folder `C:/xampp/tmp`.
+- Git Bash, to run the `.sh` scripts.
+- Microsoft Edge, only for the 390 px phone-width check.
+
+## Run everything
+
+From the repository folder, in Git Bash:
+
+```bash
+bash tests/run-all.sh          # build the QA copy, run all suites, remove the copy
+bash tests/run-all.sh --keep   # same, but keep the QA copy to look at in a browser
+```
+
+It prints one line per suite and every `FAIL` line, and ends with `ALL PASSED` or `SOME CHECKS FAILED`. Full logs are in `tests/results/` (not committed). A full run takes about 10–15 minutes.
+
+## What the QA copy is
+
+`bash tests/build-qa.sh [folder] [db]` (defaults `talentAssessmentAI_qa`, `hz_qa`) creates:
+
+- `C:\xampp\htdocs\talentAssessmentAI_qa`: the code from this working tree, with empty `uploads/` folders that have the same `.htaccess` protection as live.
+- Database `hz_qa`: a copy of the live database in which **every email address is replaced** by `qa-…@example.test`.
+- **A restricted database account.** The copy connects as `hz_qa_app`, which has the same limited privileges as the production account and only on `hz_qa`, made by `scripts/create_db_app_user.php`. The copy's `.env` holds only that account's credentials. So it never sends email (SendGrid) and never calls the AI service. Messages about failed email sends are expected there.
+
+The scripts refuse to use the live folder or the live database name. Run `tests/build-qa.sh` again for a clean copy; the suites leave tagged test rows behind.
+
+## Run one suite
+
+With a QA copy built:
+
+```bash
+cd tests/suites/F
+C:/xampp/php/php.exe tests.php http://localhost/talentAssessmentAI_qa hz_qa
+```
+
+Each prints `PASS|FAIL <id> <title> | <what it saw>` per case and a summary line. Suites create their own test data (invented names, `@example.test` addresses, generated files) and don't depend on each other.
+
+The regression suite only works on `talentAssessmentAI_qa` / `hz_qa` and needs the fixture admin that `build-qa.sh` adds:
+
+```bash
+cd tests/regression && C:/xampp/php/php.exe tests.php ../results/regression.json
+```
+
+## Suites
+
+The IDs match `docs/UI Review/Hirenza_UI_Issue_Tracker.xlsx`.
+
+| Folder | Round | Covers |
+|---|---|---|
+| `suites/A` – `D` | High issues | A: organisation and role scoping. B: accounts and assessments. C: pipeline rules and status. D: speed and file reading (uses the invented résumés in `D/pdf`) |
+| `suites/E` – `I` | Medium issues | E: sessions and account messages. F: pipeline actions and concurrent edits. G: candidate experience. H: dashboards, notifications and admin tools. I: paging, uploads and mobile layout |
+| `suites/P` | Medium follow-up | Send assessment links from the job panel, invite-by-email double submit, admin alerts for failed invitation emails |
+| `suites/K` – `O` | Low issues | K: Admin screens, audit retention, time zone. L: Account Manager screens. M: Recruiter screens, interviews, LinkedIn. N: candidate screens and test session. O: file uploads and CSV export (O generates its test files) |
+| `regression/` | All | 104 checks across registration, setup, user management, clients, screening, interview rules, reopen, offer declined, candidate emails and audit retention |
+
+## Other tools
+
+- `tools/smoke.php <base_url> <db>`: opens every sidebar page for one user of each staff role and reports PHP errors. Read-only; it can also be pointed at live (`http://localhost/talentAssessmentAI talentAssessmentDB`) to check a deploy.
+- `tools/overflow390.sh [folder] [db]`: phone-width check. Opens every staff page at 390 px in headless Edge and lists pages that scroll sideways.
+
+## When a test fails
+
+1. Read the `FAIL` line: it says what the test saw.
+2. Check whether the change was intended (new wording, a new rule). If so, update the test's expectation, and say why in the commit message.
+3. Otherwise it's a regression: fix the code, not the test.
+
+This folder is blocked from the web by `tests/.htaccess`.

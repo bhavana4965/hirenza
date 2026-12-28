@@ -1,0 +1,2 @@
+# Test suites and QA tools: run from the command line only, never served by the web application.
+Require all denied
