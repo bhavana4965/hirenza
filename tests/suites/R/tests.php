@@ -92,7 +92,7 @@ t('R-HTML-roles', 'Account Manager and HR see the same tabs on the Executive Das
 /* ============================================================ in the browser */
 foreach ($PAGES as $path => $want) {
     t('R-TAB' . $path, "$path in the browser: one table at a time, each tab shows its table; how the page opens", function () use ($S, $path, $want) {
-        return tabs_ok(browser('tabs', $S['admin'], $path), $want, $path !== '/admin-dashboard');
+        return tabs_ok(browser('tabs', $S['admin'], $path), $want, $path === '/team-matrix');
     });
 }
 t('R-TAB-anchor', 'A link to /yearly-performance#perfOnboardedDetail opens the Who Onboarded tab', function () use ($S) {

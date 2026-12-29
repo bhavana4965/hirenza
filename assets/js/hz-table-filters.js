@@ -250,12 +250,14 @@
                     ok = vals.some(function (v) { return active[i].sel.indexOf(v) !== -1; });
                 }
                 tr.style.display = ok ? "" : "none";
+                tr._hzTfOk = ok;
                 if (ok) shown++;
             });
             var filtering = !!q || active.length > 0;
             noMatch.style.display = shown === 0 ? "" : "none";
             count.textContent = filtering ? ("Showing " + shown + " of " + rows.length) : (rows.length + " record" + (rows.length === 1 ? "" : "s"));
             clear.style.display = filtering ? "" : "none";
+            if (table._hzPgRefresh) table._hzPgRefresh(true);
         }
 
         filters.forEach(function (f) {
@@ -280,8 +282,48 @@
         apply();
     }
 
+    // data-hz-page="N": show N rows at a time once a table has more than N rows. Rows hidden by the
+    // search/filters above are left out of the count, and any filter change goes back to page 1.
+    function initPager(table) {
+        if (table._hzPgRefresh) return;
+        var per = parseInt(table.getAttribute("data-hz-page"), 10);
+        if (!(per > 0)) return;
+        var first = per;
+        var head = headerRowOf(table);
+        var rows = Array.prototype.filter.call(table.rows, function (tr) {
+            if (tr === head || tr.querySelector("th") || tr.parentNode.tagName === "THEAD") return false;
+            if (tr.classList.contains("hz-tf-nomatch") || !tr.cells.length) return false;
+            if (tr.cells.length === 1 && (tr.cells[0].colSpan || 1) > 1) return false;
+            if (tr.style.display === "none" && tr._hzTfOk === undefined) return false;
+            return true;
+        });
+        if (rows.length <= per) return;
+        var page = 1;
+        var bar = document.createElement("div");
+        bar.className = "hz-tp-bar";
+        var anchor = table.closest(".hz-table-wrap") || (table.parentElement && /overflow/.test(table.parentElement.getAttribute("style") || "") ? table.parentElement : null) || table;
+        anchor.parentNode.insertBefore(bar, anchor.nextSibling);
+        function refresh(reset) {
+            if (reset) page = 1;
+            var vis = rows.filter(function (tr) { return tr._hzTfOk !== false; });
+            var pages = per > 0 ? Math.max(1, Math.ceil(vis.length / per)) : 1;
+            if (page > pages) page = pages;
+            rows.forEach(function (tr) { if (tr._hzTfOk === false) tr.style.display = "none"; });
+            vis.forEach(function (tr, i) { tr.style.display = (per <= 0 || (i >= (page - 1) * per && i < page * per)) ? "" : "none"; });
+            if (vis.length <= first) { bar.innerHTML = ""; return; }
+            if (window.hzListPager) window.hzListPager(bar, {
+                total: vis.length, page: page, per: per, sizes: [first, 10, 25, 0], label: "rows",
+                onPage: function (p) { page = p; refresh(); },
+                onPer: function (n) { per = n; refresh(true); }
+            });
+        }
+        table._hzPgRefresh = refresh;
+        refresh(true);
+    }
+
     function initAll(root) {
         (root || document).querySelectorAll("table[data-hz-filter]").forEach(init);
+        (root || document).querySelectorAll("table[data-hz-page]").forEach(initPager);
     }
 
     document.addEventListener("click", function () {

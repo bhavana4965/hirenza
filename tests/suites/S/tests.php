@@ -3,7 +3,7 @@
 //   S-TPL   All Templates (Role Templates page and the All Role Templates window): 10 per page, page bar, rows per page
 //   S-CC    Closed Candidates: tabs "Rejected & Offer Declined" and "Disqualified"; Reinstate comes back to Disqualified
 //   S-DIR   Recruiters Directory: Cards (default) and List view
-//   S-EXEC  Team Matrix and Performance open no table until a tab is pressed; tables are built only then;
+//   S-EXEC  Team Matrix opens no table until a tab is pressed; tables are built only then (Performance: see suite T);
 //           Executive Dashboard always opens on Recent Team Submissions
 //   S-ALR   messages use the app's window instead of the browser's alert (role unchanged, picture too large)
 //   S-SCR   screening window: Disqualified asks first; notes are optional (shortlist without a note)
@@ -139,7 +139,7 @@ t('S-DIR-2', 'A new browser session opens the directory in Cards view', function
 });
 
 /* ------------------------------------------------------------ S-EXEC */
-foreach (['/team-matrix' => ['Team Matrix', 'Candidate Recruitment Performance'], '/yearly-performance' => null] as $path => $want) {
+foreach (['/team-matrix' => ['Team Matrix', 'Candidate Recruitment Performance']] as $path => $want) {
     t('S-EXEC' . $path, "$path opens no table until a tab is pressed; the table is built then; kept after a filter reload", function () use ($sidA, $TABSTATE, $path, $want) {
         $r = steps($sidA, $path, [
             ['js' => $TABSTATE],
