@@ -196,6 +196,18 @@ t('U-ICON-2', 'Administration forms: fields and buttons share one baseline; row 
     return [$ok, implode('; ', $out) . '; audit Search vs buttons=' . $al . 'px'];
 });
 
+t('U-ICON-3', 'Administration inputs and dropdowns use the design style (also inside tables); sections are spaced apart', function () use ($sidA) {
+    $m = '(function(){var bad=[];[].forEach.call(document.querySelectorAll(".hz-adm input:not([type=hidden]):not([type=checkbox]),.hz-adm select"),function(e){if(!e.offsetParent)return;var c=getComputedStyle(e);if(parseFloat(c.borderRadius)<8||parseFloat(c.borderTopWidth)>1||(e.tagName==="SELECT"&&c.backgroundImage.indexOf("svg")<0))bad.push((e.name||e.id||e.tagName)+" r="+c.borderRadius+" b="+c.borderTopWidth);});var ps=[].slice.call(document.querySelectorAll(".hz-adm .sec3 > *")).filter(function(e){return e.offsetParent&&e.getBoundingClientRect().height>0;});var minGap=999;for(var i=1;i<ps.length;i++){var g=Math.round(ps[i].getBoundingClientRect().top-ps[i-1].getBoundingClientRect().bottom);if(g<minGap)minGap=g;}return {bad:bad.slice(0,4),n:bad.length,minGap:minGap};})()';
+    $ok = true; $out = [];
+    foreach (['/user-management', '/client-master', '/master-lists', '/audit-log'] as $p) {
+        $v = steps($sidA, $p, [['viewport' => [1400, 1000]], ['js' => $m]])['values'][1];
+        $good = $v['n'] === 0 && $v['minGap'] >= 8;
+        $ok = $ok && $good;
+        $out[] = basename($p) . ': off-design fields=' . $v['n'] . ($v['n'] ? ' (' . implode(', ', $v['bad']) . ')' : '') . ', smallest gap between blocks=' . $v['minGap'] . 'px';
+    }
+    return [$ok, implode('; ', $out)];
+});
+
 /* ------------------------------------------------------------ U-DIR */
 t('U-DIR-1', 'Recruiters Directory: Cards / List toggle is below the filters and directly above the cards (and the list)', function () use ($sidA) {
     $r = steps($sidA, '/recruiters-list', [['viewport' => [1400, 1000]], ['js' => '(function(){var t=document.querySelector(".hz-view-toggle"),f=document.querySelector(".dir-filter-bar"),g=document.getElementById("recruitersCardsGrid");var tr=t.getBoundingClientRect();var a={inFilters:!!t.closest(".panel")&&t.closest(".panel").contains(f),belowFilters:tr.top>f.getBoundingClientRect().bottom,aboveCards:tr.bottom<=g.getBoundingClientRect().top};document.querySelector("[data-dir-view=list]").click();var l=document.getElementById("recruitersListView");a.aboveList=tr.bottom<=l.getBoundingClientRect().top;a.list=l.offsetParent!==null;return a;})()']]);
