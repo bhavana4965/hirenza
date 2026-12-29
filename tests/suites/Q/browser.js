@@ -60,6 +60,23 @@ const timer = setTimeout(() => { out.error = 'timeout'; console.log(JSON.stringi
     events.length = 0;
     out.opened = await ev(`(function(){if(typeof openAssigneesDetailModal!=="function")return false;openAssigneesDetailModal(${Number(arg1)});return !!document.querySelector("#assigneesModalBody form[data-hz-confirm]");})()`);
     await twice(`(function(){var f=document.querySelector("#assigneesModalBody form[data-hz-confirm]");if(!f){openAssigneesDetailModal(${Number(arg1)});f=document.querySelector("#assigneesModalBody form[data-hz-confirm]");}if(!f)return false;f.querySelector("button[type=submit]").click();return true;})()`);
+  } else if (scenario === 'tabs') {
+    // tabs <path[#hash]> : the tab bar on a page; then presses each tab and records which panels are visible
+    await go(arg1);
+    const state = () => ev(`(function(){var bar=document.querySelector(".hz-tab-bar[role=tablist]");var ps=[].slice.call(document.querySelectorAll("[data-hz-tab]"));return {tabs:bar?[].map.call(bar.querySelectorAll("[role=tab]"),function(b){return b.textContent;}):[],active:bar&&bar.querySelector(".active")?bar.querySelector(".active").textContent:"",visible:ps.filter(function(p){return p.offsetParent!==null;}).map(function(p){return p.getAttribute("data-hz-tab");})};})()`);
+    out.initial = await state();
+    out.clicks = [];
+    const n = (out.initial.tabs || []).length;
+    for (let i = 0; i < n; i++) {
+      const before = events.length;
+      const isSubmit = await ev(`(function(){var b=document.querySelectorAll(".hz-tab-bar[role=tablist] [role=tab]")[${i}];var s=b.type==="submit";b.click();return s;})()`);
+      if (isSubmit) { await loaded(before); await sleep(300); } else await sleep(150);
+      out.clicks.push(await state());
+    }
+    if (process.env.SHOT) { await send('Emulation.setDeviceMetricsOverride', { width: 1400, height: 1000, deviceScaleFactor: 1, mobile: false }); await ev(`var t0=document.querySelectorAll(".hz-tab-bar[role=tablist] [role=tab]")[0];if(t0&&t0.type!=="submit")t0.click();document.head.insertAdjacentHTML("beforeend","<style>td,td *,.dir-card strong,.dir-card .muted,.profile-name{color:transparent!important}</style>")`); await sleep(200); const s = await send('Page.captureScreenshot', { format: 'png' }); fs.writeFileSync(process.env.SHOT, Buffer.from(s.result.data, 'base64')); }
+    // reload: the last tab used is kept for this page
+    await go(arg1.split('#')[0]);
+    out.afterReload = await state();
   } else if (scenario === 'profile-size') {
     await go('/profile');
     out.notes = await ev(`[].map.call(document.querySelectorAll(".hz-max-size-note"),function(n){return n.textContent;})`);
