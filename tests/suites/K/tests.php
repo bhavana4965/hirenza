@@ -121,7 +121,7 @@ t('ADM-07', 'Closed Candidates caption says reopening restores the previous stat
     $b = get('/closed-candidates', $S['admin'])['body'];
     $cap = has($b, 'Reopening restores the status the candidate had before closing.');
     $txt = html_entity_decode($b, ENT_QUOTES | ENT_HTML5, 'UTF-8');
-    $conf = (bool)preg_match('/confirm\("Reopen ' . preg_quote($REJNAME, '/') . ' for ' . preg_quote("$TAG Job 1", '/') . ' \(' . preg_quote("$TAG-1", '/') . '\)\?/', $txt);
+    $conf = (bool)preg_match('/data-hz-confirm="Reopen ' . preg_quote($REJNAME, '/') . ' for ' . preg_quote("$TAG Job 1", '/') . ' \(' . preg_quote("$TAG-1", '/') . '\)\?/', $txt);
     return [$cap && $conf && !has($b, "Reopen this candidate?"), "caption=" . yn($cap) . ", named confirm=" . yn($conf)];
 });
 t('ADM-07', 'Reopen still works (candidate back to pending, previous status restored)', function () use ($S, $REJ) {

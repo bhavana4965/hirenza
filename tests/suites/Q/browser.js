@@ -1,0 +1,81 @@
+// Drives headless Edge over the DevTools protocol (no extra packages; Node 22+ has WebSocket).
+//   node browser.js <scenario> <baseUrl> <sessionId> <arg>
+// Prints one JSON line with what it saw. Scenarios:
+//   confirm-form <path> <text>  : press the submit button of the form whose data-hz-confirm contains <text>;
+//                                 Cancel first (must not submit), then press again and Confirm (must submit).
+//   unassign <jobId>            : open the job's Assigned Recruiters & HR window on /opportunities and do the same with Unassign.
+//   profile-size                : choose a 6 MB picture on /profile; reports the message shown and the size notes.
+const { spawn } = require('child_process');
+const fs = require('fs'), os = require('os'), path = require('path');
+const [scenario, base, sid, arg1, arg2] = process.argv.slice(2);
+const EDGE = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
+const port = 9400 + Math.floor(Math.random() * 400);
+const prof = fs.mkdtempSync(path.join(os.tmpdir(), 'edge_q_'));
+const edge = spawn(EDGE, ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', `--remote-debugging-port=${port}`, `--user-data-dir=${prof}`, '--window-size=1400,1000', 'about:blank'], { stdio: 'ignore' });
+const out = {};
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const killAll = () => { try { edge.kill(); } catch (_) {} setTimeout(() => { try { fs.rmSync(prof, { recursive: true, force: true }); } catch (_) {} }, 1500); };
+const timer = setTimeout(() => { out.error = 'timeout'; console.log(JSON.stringify(out)); killAll(); process.exit(1); }, 90000);
+
+(async () => {
+  let ws;
+  for (let i = 0; i < 60 && !ws; i++) {
+    try { const list = await (await fetch(`http://127.0.0.1:${port}/json/list`)).json(); const pg = list.find(t => t.type === 'page'); if (pg) ws = pg.webSocketDebuggerUrl; } catch (_) {}
+    if (!ws) await sleep(250);
+  }
+  if (!ws) throw new Error('Edge did not start');
+  const sock = new WebSocket(ws); await new Promise((r, j) => { sock.onopen = r; sock.onerror = j; });
+  let id = 0; const wait = {}; const events = [];
+  sock.onmessage = m => { const d = JSON.parse(m.data); if (d.id && wait[d.id]) { wait[d.id](d); delete wait[d.id]; } else if (d.method) events.push(d); };
+  const send = (method, params = {}) => new Promise(r => { const n = ++id; wait[n] = r; sock.send(JSON.stringify({ id: n, method, params })); });
+  const ev = async (expr) => { const r = await send('Runtime.evaluate', { expression: expr, awaitPromise: true, returnByValue: true }); return r.result && r.result.result ? r.result.result.value : undefined; };
+  const loaded = async (from) => { for (let i = 0; i < 120; i++) { if (events.slice(from).some(e => e.method === 'Page.loadEventFired')) return true; await sleep(100); } return false; };
+  await send('Page.enable'); await send('Network.enable'); await send('Runtime.enable');
+  const host = new URL(base).hostname;
+  await send('Network.setCookie', { name: 'PHPSESSID', value: sid, domain: host, path: '/' });
+  const go = async (p) => { const from = events.length; await send('Page.navigate', { url: base + p }); await loaded(from); await sleep(300); };
+  const modalState = () => ev(`(function(){var m=document.getElementById("hzConfirmModal");return m?{open:m.classList.contains("open"),msg:document.getElementById("hzConfirmMsg").textContent,ok:document.getElementById("hzConfirmOk").textContent,url:location.pathname+location.search}:null;})()`);
+  // presses the button, Cancel, then the button again and Confirm; `press` is JS that clicks the button
+  const twice = async (press) => {
+    const start = events.length;
+    out.pressed = await ev(press); await sleep(300);
+    out.first = await modalState();
+    out.nativeDialogs = events.filter(e => e.method === 'Page.javascriptDialogOpening').length;
+    await ev('document.getElementById("hzConfirmCancel").click()'); await sleep(1000);
+    out.afterCancel = await modalState();
+    out.loadedOnCancel = events.slice(start).some(e => e.method === 'Page.loadEventFired');
+    const beforeNav = events.length;
+    await ev(press); await sleep(300);
+    await ev('document.getElementById("hzConfirmOk").click()');
+    out.submittedOnConfirm = await loaded(beforeNav); await sleep(300);
+    out.afterConfirm = await ev('({url:location.pathname+location.search, flash:(document.querySelector(".flash,.alert,[role=alert],.toast")||{}).textContent||""})');
+  };
+
+  if (scenario === 'confirm-form') {
+    await go(arg1);
+    events.length = 0;
+    await twice(`(function(){var t=${JSON.stringify(arg2)};var f=[].find.call(document.querySelectorAll("form[data-hz-confirm]"),function(x){return x.getAttribute("data-hz-confirm").indexOf(t)>=0;});if(!f)return false;var r=f.querySelector("input[name=reason]");if(r&&!r.value)r.value="Reopened for the Q test";var b=f.querySelector("button[type=submit],button:not([type])");b.click();return true;})()`);
+  } else if (scenario === 'unassign') {
+    await go('/opportunities');
+    events.length = 0;
+    out.opened = await ev(`(function(){if(typeof openAssigneesDetailModal!=="function")return false;openAssigneesDetailModal(${Number(arg1)});return !!document.querySelector("#assigneesModalBody form[data-hz-confirm]");})()`);
+    await twice(`(function(){var f=document.querySelector("#assigneesModalBody form[data-hz-confirm]");if(!f){openAssigneesDetailModal(${Number(arg1)});f=document.querySelector("#assigneesModalBody form[data-hz-confirm]");}if(!f)return false;f.querySelector("button[type=submit]").click();return true;})()`);
+  } else if (scenario === 'profile-size') {
+    await go('/profile');
+    out.notes = await ev(`[].map.call(document.querySelectorAll(".hz-max-size-note"),function(n){return n.textContent;})`);
+    out.hint = await ev(`(document.getElementById("profileImageHint")||{}).textContent||""`);
+    const big = path.join(prof, 'big-picture.png'); fs.writeFileSync(big, Buffer.alloc(6 * 1024 * 1024, 1));
+    const doc = await send('DOM.getDocument'); const node = await send('DOM.querySelector', { nodeId: doc.result.root.nodeId, selector: '#profileImageInput' });
+    const setting = send('DOM.setFileInputFiles', { nodeId: node.result.nodeId, files: [big] }); // answers only after the alert is closed
+    // setting the files fires the change event; the size check then shows an alert, so nothing may wait on the page here
+    for (let i = 0; i < 30 && !events.some(e => e.method === 'Page.javascriptDialogOpening'); i++) await sleep(100);
+    const dlg = events.find(e => e.method === 'Page.javascriptDialogOpening');
+    out.message = dlg ? dlg.params.message : null;
+    if (dlg) await send('Page.handleJavaScriptDialog', { accept: true });
+    await setting;
+    await sleep(200);
+    out.fileCleared = await ev('document.getElementById("profileImageInput").files.length===0');
+  }
+  console.log(JSON.stringify(out));
+  clearTimeout(timer); sock.close(); killAll(); setTimeout(() => process.exit(0), 300);
+})().catch(e => { out.error = String(e && e.message || e); console.log(JSON.stringify(out)); clearTimeout(timer); killAll(); setTimeout(() => process.exit(1), 300); });

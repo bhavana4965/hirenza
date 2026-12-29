@@ -6,7 +6,7 @@ These suites check the fixes made in the December 2026 review rounds, plus a 104
 
 - XAMPP in `C:\xampp` (Apache and MySQL running). The scripts use `C:/xampp/php/php.exe`, `C:/xampp/mysql/bin` and the session folder `C:/xampp/tmp`.
 - Git Bash, to run the `.sh` scripts.
-- Microsoft Edge, only for the 390 px phone-width check.
+- Microsoft Edge, for the 390 px phone-width check and the click-through checks in suite Q (which also needs Node 22+).
 
 ## Run everything
 
@@ -56,6 +56,7 @@ The IDs match `docs/UI Review/Hirenza_UI_Issue_Tracker.xlsx`.
 | `suites/E` – `I` | Medium issues | E: sessions and account messages. F: pipeline actions and concurrent edits. G: candidate experience. H: dashboards, notifications and admin tools. I: paging, uploads and mobile layout |
 | `suites/P` | Medium follow-up | Send assessment links from the job panel, invite-by-email double submit, admin alerts for failed invitation emails |
 | `suites/K` – `O` | Low issues | K: Admin screens, audit retention, time zone. L: Account Manager screens. M: Recruiter screens, interviews, LinkedIn. N: candidate screens and test session. O: file uploads and CSV export (O generates its test files) |
+| `suites/Q` | Handover follow-up | Initials with brackets, one 5 MB profile-picture limit, assessment summary after earlier links, Unassign confirmation, the app's own confirmation window instead of the browser's (uses headless Edge through `Q/browser.js`, Node 22+) |
 | `regression/` | All | 104 checks across registration, setup, user management, clients, screening, interview rules, reopen, offer declined, candidate emails and audit retention |
 
 ## Other tools
