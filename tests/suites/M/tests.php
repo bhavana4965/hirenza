@@ -196,7 +196,7 @@ t('REC-11d', 'Auto-rejected row has a Delete action with a confirm naming the ca
     $recMatch($S['rec']);
     $b = get('/match', $S['rec'])['body'];
     $row = row_of($b, "$TAG Auto Rejected");
-    $ok = str_contains($row, 'submitDeleteMatchResume(' . $R11rej . ')') && str_contains($row, 'confirm(') && str_contains(html_entity_decode($row), "auto-rejected resume of $TAG Auto Rejected");
+    $ok = str_contains($row, 'submitDeleteMatchResume(' . $R11rej . ')') && str_contains($row, 'hzConfirm(') && str_contains(html_entity_decode($row), "auto-rejected resume of $TAG Auto Rejected");
     return [$ok, $ok ? 'delete with confirm' : 'no delete in row: ' . substr(plain($row), 0, 120)];
 });
 t('REC-11e', 'Another organisation\'s recruiter cannot delete it', function () use ($S, $R11rej, $JOB) {
