@@ -284,7 +284,8 @@ t('ADM-06b', 'AM can schedule L1 again; Reopened clears, history stays', functio
 t('ADM-08a', 'Client switches show meaning + value and confirm the effect', function () use ($S, $IVC) {
     $b = get('/client-master', $S['adm'])['body'];
     $p = plain($b);
-    return [has($p, 'Interviews required: Yes') && has($p, 'Email candidates: No') && has($b, 'Turn OFF client interviews for') && has($b, 'open job'), (has($p, 'Interviews required: Yes') ? 'labels ok' : 'labels missing') . '; ' . (has($b, 'Turn OFF client interviews') ? 'confirm ok' : 'confirm missing')];
+    // the switches are icon buttons (fix11): meaning + value are in each button's tooltip / accessible name
+    return [has($b, 'aria-label="Interviews required: Yes') && has($b, 'aria-label="Email candidates: No') && has($b, 'Turn OFF client interviews for') && has($b, 'open job'), (has($b, 'aria-label="Interviews required: Yes') ? 'labels ok' : 'labels missing') . '; ' . (has($b, 'Turn OFF client interviews') ? 'confirm ok' : 'confirm missing')];
 });
 t('ADM-08b', 'Switch change works; add-client message reports both settings', function () use ($S, $TAG, $DIRC) {
     $cid = (int)q('SELECT id FROM clients WHERE name=?', [$DIRC]);
