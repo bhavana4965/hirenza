@@ -4028,13 +4028,8 @@ function screening_param_display_label(string $key, string $label): string {
 }
 /** REC-09: shortlisting needs the key checks this job's checklist has (interest + notice period) or a note of 10+ characters. */
 function screening_shortlist_evidence_error(array $paramMap, array $checkedKeys, string $notes): string {
-    $notes = trim($notes);
-    if ((function_exists('mb_strlen') ? mb_strlen($notes, 'UTF-8') : strlen($notes)) >= 10) return '';
-    $keys = array_values(array_intersect(['interested', 'notice_period'], array_keys($paramMap)));
-    if ($keys && !array_diff($keys, $checkedKeys)) return '';
-    if (!$keys) return 'To shortlist this candidate, add a screening note (at least 10 characters) explaining why.';
-    $names = array_map(static fn(string $k): string => '"' . $paramMap[$k] . '"', $keys);
-    return 'To shortlist, confirm ' . implode(' and ', $names) . ', or add a screening note (at least 10 characters) explaining why the candidate is shortlisted.';
+    // Screening notes are optional (29 Dec 2026): a candidate can be shortlisted without a note or particular ticks.
+    return '';
 }
 
 /** REC-18: assessment score as a percentage badge (green 70%+, amber 50-69%, red below 50%) with the points underneath. */
@@ -4262,6 +4257,14 @@ function hz_list_url(array $set): string {
 }
 
 /** PERF-06: page links (50 per page). */
+/** Executive tabs: keep a tab panel's contents in a <template> until its tab is opened (the tab script builds it then). */
+function hz_tab_lazy(string $html): string {
+    $open = strpos($html, '>');
+    $close = strrpos($html, '</div>');
+    if ($open === false || $close === false || $close <= $open) return $html;
+    return substr($html, 0, $open + 1) . '<template data-hz-lazy>' . substr($html, $open + 1, $close - $open - 1) . '</template>' . substr($html, $close);
+}
+
 function hz_render_pager(string $pageParam, int $page, int $pages, int $total, int $perPage, string $anchor = ''): string {
     if ($total <= 0) return '';
     $from = ($page - 1) * $perPage + 1;
@@ -7334,8 +7337,18 @@ function render_qualified_and_rejected_sections(array $rows, bool $includeRoleCo
     $skillsPayload = [];
     $qrPage = qualification_lists_page($qualified, $rejected); // PERF-06 / D-FU: 50 per page, search on the server
     echo $qrPage['search_html'];
-    render_candidate_qualification_table($qrPage['qualified'], true, $includeRoleCol, $panelContext, $skillsPayload, $qrPage['qualified_meta']);
-    render_candidate_qualification_table($qrPage['rejected'], false, $includeRoleCol, $panelContext, $skillsPayload, $qrPage['rejected_meta']);
+    if ($panelContext === 'dashboard') {
+        // Dashboard "All Submissions": the two lists are tabs (Qualified first); the Rejected table is built when its tab is opened.
+        foreach ([[true, 'Qualified', 'qualified'], [false, 'Rejected', 'rejected']] as [$qrIsQ, $qrTab, $qrKey]) {
+            ob_start();
+            render_candidate_qualification_table($qrPage[$qrKey], $qrIsQ, $includeRoleCol, $panelContext, $skillsPayload, $qrPage[$qrKey . '_meta']);
+            $qrHtml = (string)preg_replace('/^<div /', '<div data-hz-tab="' . $qrTab . '" data-hz-tab-count="' . (int)($qrPage[$qrKey . '_meta']['total'] ?? 0) . '"' . ($qrIsQ ? ' data-hz-tab-start="first"' : '') . ' ', (string)ob_get_clean(), 1);
+            echo $qrIsQ ? $qrHtml : hz_tab_lazy($qrHtml);
+        }
+    } else {
+        render_candidate_qualification_table($qrPage['qualified'], true, $includeRoleCol, $panelContext, $skillsPayload, $qrPage['qualified_meta']);
+        render_candidate_qualification_table($qrPage['rejected'], false, $includeRoleCol, $panelContext, $skillsPayload, $qrPage['rejected_meta']);
+    }
 
     $skillsJson = json_encode($skillsPayload, JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT);
     echo '<div id="qualSkillsModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="qualSkillsModalTitle" onclick="if(event.target===this)closeQualSkillsModal()">';
@@ -7786,7 +7799,7 @@ JS;
         echo '<div class="modal-dialog" style="width:min(600px,100%)">';
         echo '<div class="modal-header"><div><h3 id="startScreeningTitle" style="margin:0">Candidate Screening Checklist</h3><div id="startScreeningSubtitle" class="muted small" style="margin-top:4px">'.e($candName).' &middot; Job Match Score: '.e((string)$scorePct).'%</div></div><button type="button" class="modal-close" onclick="closeStartScreeningModal()" aria-label="Close">&times;</button></div>';
         echo '<form id="startScreeningForm" method="post"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="submit-screening-checklist"><input type="hidden" name="resume_id" id="screeningModalResumeId" value="'.$rid.'">';
-        echo '<div class="modal-body"><p class="muted small" style="margin:0 0 10px">Tick the items you confirmed with the candidate, then mark as <strong>Shortlisted</strong> or <strong>Disqualified</strong>. To shortlist, confirm the candidate\'s interest in the position and the notice period, or add a note (at least 10 characters) explaining why.</p>';
+        echo '<div class="modal-body"><p class="muted small" style="margin:0 0 10px">Tick the items you confirmed with the candidate, then mark as <strong>Shortlisted</strong> or <strong>Disqualified</strong>. Notes are optional.</p>';
         echo '<div class="screening-check-list">';
         foreach ($screeningParams as $key => $label) {
             echo '<label class="screening-check-item"><input type="checkbox" name="screening_checks[]" value="'.e($key).'"><span>'.e($label).'</span></label>';
@@ -7833,9 +7846,10 @@ function scrDetailsPrefill(item){item=item||{};scrDetailsRefresh({current_ctc:it
 document.addEventListener("DOMContentLoaded",function(){scrDetailsPrefill({});});
 </script>
 JS;
-        echo '<div style="margin-top:14px"><label for="screeningModalNotes">Notes</label><textarea id="screeningModalNotes" name="recruiter_notes" rows="3" placeholder="Add screening remarks, availability, notice period details, or disqualification reason..."></textarea></div>';
+        echo '<div style="margin-top:14px"><label for="screeningModalNotes">Notes <span class="muted small">(optional)</span></label><textarea id="screeningModalNotes" name="recruiter_notes" rows="3" placeholder="Add screening remarks, availability, notice period details, or disqualification reason..."></textarea></div>';
         echo '</div>';
         echo '<div class="modal-footer"><button type="button" class="secondary btn-sm" onclick="closeStartScreeningModal()">Cancel</button><div class="table-actions"><button type="submit" name="screening_decision" value="disqualified" class="btn-danger-soft btn-sm">Disqualified</button><button type="submit" name="screening_decision" value="shortlisted" class="btn-sm">Shortlisted</button></div></div>';
+        echo '<script>document.addEventListener("submit",function(e){var f=e.target,b=e.submitter;if(!f||f.id!=="startScreeningForm"||!b||b.value!=="disqualified"||!window.hzConfirmForm)return;var s=document.getElementById("startScreeningSubtitle"),n=s?String(s.textContent||"").split(" \u00b7 ")[0].trim():"";if(!window.hzConfirmForm(f,"Disqualify "+(n||"this candidate")+"? The candidate moves to Closed Candidates, where an Admin or Recruiter can reinstate it with a reason.",b,{ok:"Disqualify"})){e.preventDefault();e.stopImmediatePropagation();}},true);</script>';
         echo '</form></div></div>';
 
         $skillsJson = json_encode($skillsModalPayload, JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT);
@@ -8065,6 +8079,9 @@ function fetch_resumes_database_page(PDO $db, array $u, string $search, string $
         $filtered = true;
     } elseif ($statusFilter === 'selected') {
         $where[] = 'COALESCE(cer.is_selected, 0) = 1';
+        $filtered = true;
+    } elseif ($statusFilter === 'shortsel') { // the "Resume Shortlisted / Selected" card
+        $where[] = "($shortExpr OR COALESCE(cer.is_selected, 0) = 1)";
         $filtered = true;
     }
     $whereSql = implode(' AND ', $where);
@@ -9669,7 +9686,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $_SESSION['_flash'] = ['type' => 'success', 'message' => "{$riName} reinstated with status {$riTarget}. The candidate is back in Job Match for " . (trim((string)$riRow['role_or_topic']) ?: 'the job role') . '.'];
             }
         }
-        header('Location: ' . route_url('closed-candidates'));
+        header('Location: ' . route_url('closed-candidates') . '#disqualifiedCandidates');
         exit;
     } elseif ($postAction === 'reopen-candidate') {
         require_login();
@@ -13202,18 +13219,22 @@ function layout_end(): void {
         // Promise; forms with data-hz-confirm="..." ask before they submit (the OK button takes the submit button's label).
         echo <<<'HZCONFIRM'
 <div id="hzConfirmModal" class="modal-backdrop" role="alertdialog" aria-modal="true" aria-labelledby="hzConfirmTitle" aria-describedby="hzConfirmMsg" style="z-index:9990"><div class="modal-dialog" style="width:min(460px,100%)"><div class="modal-header"><h3 id="hzConfirmTitle" style="font-weight:700">Please confirm</h3></div><div class="modal-body"><p id="hzConfirmMsg" style="margin:0;color:#334155;white-space:pre-line;overflow-wrap:anywhere"></p></div><div class="modal-footer"><button type="button" id="hzConfirmCancel" class="secondary btn-sm">Cancel</button><button type="button" id="hzConfirmOk" class="btn-sm">Confirm</button></div></div></div>
-<script>(function(){var m=document.getElementById("hzConfirmModal"),msgEl=document.getElementById("hzConfirmMsg"),okB=document.getElementById("hzConfirmOk"),noB=document.getElementById("hzConfirmCancel"),done=null,back=null;if(!m)return;function close(v){if(!done)return;var d=done;done=null;m.classList.remove("open");okB.classList.remove("btn-danger-soft");if(back&&back.focus){try{back.focus();}catch(_e){}}d(v);}window.hzConfirm=function(text,opt){opt=opt||{};if(done)close(false);return new Promise(function(res){done=res;back=document.activeElement;msgEl.textContent=String(text||"Are you sure?");okB.textContent=opt.ok||"Confirm";if(opt.danger||/delete|deactivate|remove|unassign|disqualify/i.test(okB.textContent))okB.classList.add("btn-danger-soft");m.classList.add("open");setTimeout(function(){noB.focus();},0);});};okB.addEventListener("click",function(){close(true);});noB.addEventListener("click",function(){close(false);});m.addEventListener("click",function(e){if(e.target===m)close(false);});document.addEventListener("keydown",function(e){if(done&&e.key==="Escape"){e.preventDefault();e.stopPropagation();close(false);}},true);window.hzConfirmForm=function(f,text,submitter,opt){if(f._hzOk){f._hzOk=false;return true;}opt=opt||{};if(!opt.ok){var b=submitter||f.querySelector("button[type=submit],input[type=submit]"),l=b?String(b.textContent||b.value||"").trim():"";if(l&&l.length<=24)opt.ok=l;}window.hzConfirm(text,opt).then(function(y){if(!y)return;f._hzOk=true;if(f.requestSubmit){try{f.requestSubmit(submitter||undefined);return;}catch(_e){}}f._hzOk=false;HTMLFormElement.prototype.submit.call(f);});return false;};document.addEventListener("submit",function(e){var f=e.target;if(!f||!f.getAttribute)return;var t=f.getAttribute("data-hz-confirm");if(t===null)return;if(!window.hzConfirmForm(f,t,e.submitter||null,{ok:f.getAttribute("data-hz-confirm-ok")||""})){e.preventDefault();e.stopImmediatePropagation();}},true);})();</script>
+<script>(function(){var m=document.getElementById("hzConfirmModal"),msgEl=document.getElementById("hzConfirmMsg"),okB=document.getElementById("hzConfirmOk"),noB=document.getElementById("hzConfirmCancel"),done=null,back=null;if(!m)return;function close(v){if(!done)return;var d=done;done=null;m.classList.remove("open");okB.classList.remove("btn-danger-soft");if(back&&back.focus){try{back.focus();}catch(_e){}}d(v);}window.hzConfirm=function(text,opt){opt=opt||{};if(done)close(false);return new Promise(function(res){done=res;back=document.activeElement;var tt=document.getElementById("hzConfirmTitle");if(tt)tt.textContent=opt.title||(opt.alert?"Please note":"Please confirm");noB.style.display=opt.alert?"none":"";m.setAttribute("role",opt.alert?"dialog":"alertdialog");msgEl.textContent=String(text||"Are you sure?");okB.textContent=opt.ok||"Confirm";if(!opt.alert&&(opt.danger||/delete|deactivate|remove|unassign|disqualify/i.test(okB.textContent)))okB.classList.add("btn-danger-soft");m.classList.add("open");setTimeout(function(){(opt.alert?okB:noB).focus();},0);});};window.hzAlert=function(text,opt){opt=opt||{};opt.alert=true;opt.ok=opt.ok||"OK";return window.hzConfirm(text,opt);};okB.addEventListener("click",function(){close(true);});noB.addEventListener("click",function(){close(false);});m.addEventListener("click",function(e){if(e.target===m)close(false);});document.addEventListener("keydown",function(e){if(done&&e.key==="Escape"){e.preventDefault();e.stopPropagation();close(false);}},true);window.hzConfirmForm=function(f,text,submitter,opt){if(f._hzOk){f._hzOk=false;return true;}opt=opt||{};if(!opt.ok){var b=submitter||f.querySelector("button[type=submit],input[type=submit]"),l=b?String(b.textContent||b.value||"").trim():"";if(l&&l.length<=24)opt.ok=l;}window.hzConfirm(text,opt).then(function(y){if(!y)return;f._hzOk=true;if(f.requestSubmit){try{f.requestSubmit(submitter||undefined);return;}catch(_e){}}f._hzOk=false;HTMLFormElement.prototype.submit.call(f);});return false;};document.addEventListener("submit",function(e){var f=e.target;if(!f||!f.getAttribute)return;var t=f.getAttribute("data-hz-confirm");if(t===null)return;if(!window.hzConfirmForm(f,t,e.submitter||null,{ok:f.getAttribute("data-hz-confirm-ok")||""})){e.preventDefault();e.stopImmediatePropagation();}},true);})();</script>
 HZCONFIRM;
         // Tables in tabs: panels marked data-hz-tab="Label" (optional data-hz-tab-count) are shown one at a time under a tab bar.
         // The tab follows the address (#panelId), then the last tab used on this page (this browser tab), then the first.
+        // data-hz-tab-start on the first panel: "first" always opens the first tab, "none" opens no tab until one is clicked
+        // (both still keep the tab after a filter, sort or page change on the same page). Panels wrapped by hz_tab_lazy()
+        // are built when their tab is first opened. window.hzListPager(el, {...}) draws a page bar for lists paged in the browser.
         echo <<<'HZTABS'
-<style>.hz-tab-bar{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 14px;padding:0 0 10px;border-bottom:1px solid #e4e0f2}.hz-tab-bar button.tab-btn{min-height:36px;border-radius:999px!important;box-shadow:none!important}.hz-tab-bar button.tab-btn:not(.active){background:#fff!important;color:#4b3f72!important;border:1px solid #d9d3f0!important}.hz-tab-bar button.tab-btn:not(.active):hover{background:#f4f1fd!important;color:#3b2a85!important}.hz-tab-bar button.tab-btn.active{background:var(--hz-primary,#5b3fd1)!important;color:#fff!important;border:1px solid var(--hz-primary,#5b3fd1)!important}.hz-tab-bar button.tab-btn:focus-visible{outline:2px solid #3b2a85;outline-offset:2px}</style>
-<script>(function(){var ps=[].slice.call(document.querySelectorAll("[data-hz-tab]"));if(ps.length<2)return;var key="hz_tab:"+location.pathname,bar=document.createElement("div"),btns=[];bar.className="tab-bar hz-tab-bar";bar.setAttribute("role","tablist");bar.setAttribute("aria-label","Tables on this page");function show(i,save){ps.forEach(function(p,j){var on=j===i;p.style.display=on?"":"none";btns[j].classList.toggle("active",on);btns[j].setAttribute("aria-selected",on?"true":"false");btns[j].tabIndex=on?0:-1;});if(save){try{sessionStorage.setItem(key,ps[i].id);}catch(_e){}}}function idxFor(id){if(!id)return -1;var el=document.getElementById(id);if(!el)return -1;for(var j=0;j<ps.length;j++){if(ps[j]===el||ps[j].contains(el))return j;}return -1;}ps.forEach(function(p,i){if(!p.id)p.id="hzTabPanel"+i;var b=document.createElement("button"),c=p.getAttribute("data-hz-tab-count");b.type="button";b.className="tab-btn btn-sm";b.id=p.id+"Tab";b.setAttribute("role","tab");b.setAttribute("aria-controls",p.id);b.textContent=p.getAttribute("data-hz-tab")+(c!==null&&c!==""?" ("+c+")":"");p.setAttribute("role","tabpanel");p.setAttribute("aria-labelledby",b.id);p.style.marginTop="0";b.addEventListener("click",function(){show(i,true);});b.addEventListener("keydown",function(e){var n=null;if(e.key==="ArrowRight")n=(i+1)%ps.length;else if(e.key==="ArrowLeft")n=(i-1+ps.length)%ps.length;else if(e.key==="Home")n=0;else if(e.key==="End")n=ps.length-1;if(n!==null){e.preventDefault();show(n,true);btns[n].focus();}});btns.push(b);bar.appendChild(b);});ps[0].parentNode.insertBefore(bar,ps[0]);window.hzTabShow=function(id){var i=idxFor(id);if(i<0)return false;show(i,true);bar.scrollIntoView({behavior:"smooth",block:"start"});return true;};var start=-1,stored=null;try{start=idxFor(decodeURIComponent(location.hash.slice(1)));}catch(_e){}try{stored=sessionStorage.getItem(key);}catch(_e){}if(start<0)start=idxFor(stored);if(start<0)start=0;show(start,false);window.addEventListener("hashchange",function(){var i=-1;try{i=idxFor(decodeURIComponent(location.hash.slice(1)));}catch(_e){}if(i>=0)show(i,true);});})();</script>
+<style>.hz-tab-bar{display:flex;flex-wrap:wrap;gap:8px;margin:0 0 14px;padding:0 0 10px;border-bottom:1px solid #e4e0f2}.hz-tab-bar button.tab-btn{min-height:36px;border-radius:999px!important;box-shadow:none!important}.hz-tab-bar button.tab-btn:not(.active){background:#fff!important;color:#4b3f72!important;border:1px solid #d9d3f0!important}.hz-tab-bar button.tab-btn:not(.active):hover{background:#f4f1fd!important;color:#3b2a85!important}.hz-tab-bar button.tab-btn.active{background:var(--hz-primary,#5b3fd1)!important;color:#fff!important;border:1px solid var(--hz-primary,#5b3fd1)!important}.hz-tab-bar button.tab-btn:focus-visible{outline:2px solid #3b2a85;outline-offset:2px}.hz-list-pager{padding:0 12px 6px}.hz-tab-hint{margin:0 0 14px;padding:14px 16px;border:1px dashed #d9d3f0;border-radius:12px;background:#faf8ff}.hz-list-pager .hz-pager-links button{display:inline-flex;align-items:center;justify-content:center;min-width:34px;min-height:34px;padding:0 10px;border-radius:10px!important;font-weight:600;background:#fff!important;border:1px solid #d6d1e6!important;color:#3b2f7a!important;box-shadow:none!important;cursor:pointer}.hz-list-pager .hz-pager-links button:hover{background:#f3efff!important}.hz-pager-size{display:inline-flex;align-items:center;gap:6px;margin:0 8px 0 0;font-weight:600;color:#6f6b7d;white-space:nowrap}.hz-pager-size select{width:auto!important;min-height:34px;margin:0!important;padding:4px 8px}</style>
+<script>(function(){var ps=[].slice.call(document.querySelectorAll("[data-hz-tab]"));function build(p){var t=p.querySelector("template[data-hz-lazy]");if(t&&t.parentNode===p){p.replaceChild(document.importNode(t.content,true),t);if(window.hzInitTableFilters)window.hzInitTableFilters(p);}}if(ps.length<2){ps.forEach(build);return;}var mode=ps[0].getAttribute("data-hz-tab-start")||"",key="hz_tab:"+location.pathname,bar=document.createElement("div"),hint=document.createElement("p"),btns=[];bar.className="tab-bar hz-tab-bar";bar.setAttribute("role","tablist");bar.setAttribute("aria-label","Tables on this page");hint.className="muted small hz-tab-hint";hint.textContent="Choose a tab above to see its table.";function show(i,save){ps.forEach(function(p,j){var on=j===i;if(on)build(p);p.style.display=on?"":"none";btns[j].classList.toggle("active",on);btns[j].setAttribute("aria-selected",on?"true":"false");btns[j].tabIndex=(on||(i<0&&j===0))?0:-1;});hint.style.display=i<0?"":"none";if(save&&i>=0){try{sessionStorage.setItem(key,ps[i].id);}catch(_e){}}}function idxFor(id){if(!id)return -1;var el=document.getElementById(id);if(!el)return -1;for(var j=0;j<ps.length;j++){if(ps[j]===el||ps[j].contains(el))return j;}return -1;}ps.forEach(function(p,i){if(!p.id)p.id="hzTabPanel"+i;var b=document.createElement("button"),c=p.getAttribute("data-hz-tab-count");b.type="button";b.className="tab-btn btn-sm";b.id=p.id+"Tab";b.setAttribute("role","tab");b.setAttribute("aria-controls",p.id);b.textContent=p.getAttribute("data-hz-tab")+(c!==null&&c!==""?" ("+c+")":"");p.setAttribute("role","tabpanel");p.setAttribute("aria-labelledby",b.id);p.style.marginTop="0";b.addEventListener("click",function(){show(i,true);});b.addEventListener("keydown",function(e){var n=null;if(e.key==="ArrowRight")n=(i+1)%ps.length;else if(e.key==="ArrowLeft")n=(i-1+ps.length)%ps.length;else if(e.key==="Home")n=0;else if(e.key==="End")n=ps.length-1;if(n!==null){e.preventDefault();show(n,true);btns[n].focus();}});btns.push(b);bar.appendChild(b);});ps[0].parentNode.insertBefore(bar,ps[0]);ps[0].parentNode.insertBefore(hint,ps[0]);window.hzTabShow=function(id){var i=idxFor(id);if(i<0)return false;show(i,true);bar.scrollIntoView({behavior:"smooth",block:"start"});return true;};var start=-1,stored=null,same=false;try{start=idxFor(decodeURIComponent(location.hash.slice(1)));}catch(_e){}try{stored=sessionStorage.getItem(key);}catch(_e){}try{var r=document.referrer?new URL(document.referrer):null;same=!!r&&r.origin===location.origin&&r.pathname===location.pathname;}catch(_e){}if(start<0&&(mode===""||same))start=idxFor(stored);if(start<0&&mode!=="none")start=0;show(start,false);window.addEventListener("hashchange",function(){var i=-1;try{i=idxFor(decodeURIComponent(location.hash.slice(1)));}catch(_e){}if(i>=0)show(i,true);});})();</script>
+<script>window.hzListPager=function(el,o){if(!el)return;o=o||{};var total=Math.max(0,o.total|0),per=Math.max(0,o.per|0),pages=per>0?Math.max(1,Math.ceil(total/per)):1,page=Math.min(Math.max(1,o.page|0),pages),from=total?(per>0?(page-1)*per+1:1):0,to=per>0?Math.min(total,page*per):total,h="",sizes=[10,25,50,0];function b(p,t,a){return '<button type="button" data-p="'+p+'" aria-label="'+a+'">'+t+'</button>';}if(!total){el.innerHTML="";return;}h='<nav class="hz-pager hz-list-pager" aria-label="Pages"><span class="hz-pager-info">Showing '+from+'–'+to+' of '+total+(o.label?' '+o.label:'')+'</span><span class="hz-pager-links"><label class="hz-pager-size">Rows per page <select aria-label="Rows per page">'+sizes.map(function(n){return '<option value="'+n+'"'+(n===per?' selected':'')+'>'+(n?n:'All')+'</option>';}).join("")+'</select></label>';if(pages>1){if(page>1)h+=b(page-1,"&lsaquo; Prev","Previous page");var prev=0;for(var p=1;p<=pages;p++){if(p!==1&&p!==pages&&Math.abs(p-page)>2)continue;if(prev&&p>prev+1)h+='<span class="hz-pager-gap">…</span>';h+=p===page?'<span class="hz-pager-cur" aria-current="page">'+p+'</span>':b(p,String(p),"Page "+p);prev=p;}if(page<pages)h+=b(page+1,"Next &rsaquo;","Next page");}h+='</span></nav>';el.innerHTML=h;[].forEach.call(el.querySelectorAll("button[data-p]"),function(x){x.addEventListener("click",function(){if(o.onPage)o.onPage(parseInt(x.getAttribute("data-p"),10)||1);});});var s=el.querySelector("select");if(s)s.addEventListener("change",function(){if(o.onPer)o.onPer(parseInt(s.value,10)||0);});};</script>
 HZTABS;
         $timeoutUrl = route_url('session-timeout', ['ajax' => 1]);
         $loginUrl = route_url('login');
         echo '<div id="sessionWarnModal" class="modal-backdrop" role="alertdialog" aria-modal="true" aria-labelledby="sessionWarnTitle" style="z-index:9998"><div class="modal-dialog" style="width:min(440px,100%)"><div class="modal-header"><h3 id="sessionWarnTitle" style="font-weight:700">Are you still there?</h3></div><div class="modal-body"><p style="margin:0;color:#334155">You will be signed out in <strong><span id="sessionWarnSecs">120</span> seconds</strong> because of inactivity. Anything not saved on this page would be lost.</p></div><div class="modal-footer"><button type="button" id="sessionStayBtn" class="btn-sm">Stay signed in</button></div></div></div>';
-        echo '<script>(function(){var timeoutMs='.(int)$timeoutMs.',warnMs=120000,pingEvery=300000,storageKey="ta_last_activity_'.(int)$uid.'",pingKey="ta_last_ping_'.(int)$uid.'",keepUrl='.json_encode(route_url('keep-alive')).',timeoutUrl='.json_encode($timeoutUrl).',loginUrl='.json_encode($loginUrl).';var modal=document.getElementById("sessionExpiredModal"),okBtn=document.getElementById("sessionExpiredOkBtn"),warnModal=document.getElementById("sessionWarnModal"),stayBtn=document.getElementById("sessionStayBtn"),warnSecs=document.getElementById("sessionWarnSecs");var expired=false,warned=false,pinging=false,lastWrite=0,lastActivity=Date.now(),lastPing=Date.now(),timer=null;function rdNum(k){try{return Number(localStorage.getItem(k)||"0");}catch(_e){return 0;}}function wrNum(k,v){try{localStorage.setItem(k,String(v));}catch(_e){}}wrNum(storageKey,lastActivity);wrNum(pingKey,lastPing);function sync(){var a=rdNum(storageKey),p=rdNum(pingKey);if(a>lastActivity)lastActivity=a;if(p>lastPing)lastPing=p;}function hideWarn(){warned=false;if(warnModal)warnModal.classList.remove("open");}function triggerExpired(serverSaid){if(expired)return;expired=true;if(timer)clearInterval(timer);hideWarn();if(!serverSaid){fetch(timeoutUrl,{method:"GET",credentials:"same-origin"}).catch(function(){});}if(modal){modal.classList.add("open");}if(okBtn){okBtn.focus();}}function ping(){if(expired||pinging)return;pinging=true;lastPing=Date.now();wrNum(pingKey,lastPing);fetch(keepUrl,{method:"GET",credentials:"same-origin",cache:"no-store",headers:{"Accept":"application/json"}}).then(function(r){pinging=false;if(r.status===401)triggerExpired(true);}).catch(function(){pinging=false;});}function markActivity(){if(expired)return;var now=Date.now();lastActivity=now;if(now-lastWrite>=1000){lastWrite=now;wrNum(storageKey,now);}if(warned){hideWarn();ping();return;}if(now-lastPing>=pingEvery)ping();}function checkIdle(){if(expired)return;var now=Date.now();sync();var idle=now-lastActivity;if(idle>=timeoutMs){triggerExpired(false);return;}if(lastActivity>lastPing&&now-lastPing>=pingEvery)ping();if(idle>=timeoutMs-warnMs){if(!warned){warned=true;if(warnModal)warnModal.classList.add("open");if(stayBtn)stayBtn.focus();}if(warnSecs)warnSecs.textContent=String(Math.max(0,Math.ceil((timeoutMs-idle)/1000)));}else if(warned){hideWarn();}}["mousemove","mousedown","keydown","scroll","touchstart","click","input","change"].forEach(function(evt){document.addEventListener(evt,markActivity,{passive:true,capture:true});});window.addEventListener("storage",function(e){if(e.key===storageKey||e.key===pingKey)sync();});window.addEventListener("focus",checkIdle);document.addEventListener("visibilitychange",function(){if(!document.hidden)checkIdle();});document.addEventListener("keydown",function(e){if(expired&&e.key==="Escape"){e.preventDefault();}},true);if(stayBtn){stayBtn.addEventListener("click",function(){lastActivity=Date.now();wrNum(storageKey,lastActivity);hideWarn();ping();});}if(okBtn){okBtn.addEventListener("click",function(){window.location.href=loginUrl;});}timer=setInterval(checkIdle,1000);})();(function(){var maxPost='.hz_ini_bytes((string)ini_get('post_max_size')).',maxFile='.hz_ini_bytes((string)ini_get('upload_max_filesize')).',msg='.json_encode(upload_too_large_message()).',mb='.upload_limit_mb().';function ownMb(inp){var v=parseFloat(inp&&inp.getAttribute?(inp.getAttribute("data-max-mb")||""):"");return v>0?v:0;}function sizeOf(inp){var t=0,big=false,own=ownMb(inp),lim=own>0?own*1048576:maxFile;if(inp&&inp.files){for(var i=0;i<inp.files.length;i++){t+=inp.files[i].size;if(lim>0&&inp.files[i].size>lim)big=true;}}return{t:t,big:big,msg:own>0?"The file is too large (maximum "+own+" MB).":msg};}document.querySelectorAll(\'input[type="file"]\').forEach(function(inp){if(ownMb(inp))return;var n=document.createElement("div");n.className="small muted hz-max-size-note";n.textContent="Maximum file size: "+mb+" MB";var p=inp.parentNode;if(!p)return;if(p.classList&&p.classList.contains("upload-drop")){p.appendChild(n);}else{inp.insertAdjacentElement("afterend",n);}});document.addEventListener("change",function(e){var t=e.target;if(!t||t.type!=="file")return;var s=sizeOf(t);if(s.big||(maxPost>0&&s.t>maxPost)){alert(s.big?s.msg:msg);try{t.value="";}catch(_e){}}},true);document.addEventListener("submit",function(e){var f=e.target;if(!f||!f.querySelectorAll)return;var tot=0,big=false,bm=msg;f.querySelectorAll(\'input[type="file"]\').forEach(function(i){var s=sizeOf(i);tot+=s.t;if(s.big){big=true;bm=s.msg;}});if(big||(maxPost>0&&tot>maxPost)){e.preventDefault();e.stopImmediatePropagation();alert(big?bm:msg);}},true);})();</script>';
+        echo '<script>(function(){var timeoutMs='.(int)$timeoutMs.',warnMs=120000,pingEvery=300000,storageKey="ta_last_activity_'.(int)$uid.'",pingKey="ta_last_ping_'.(int)$uid.'",keepUrl='.json_encode(route_url('keep-alive')).',timeoutUrl='.json_encode($timeoutUrl).',loginUrl='.json_encode($loginUrl).';var modal=document.getElementById("sessionExpiredModal"),okBtn=document.getElementById("sessionExpiredOkBtn"),warnModal=document.getElementById("sessionWarnModal"),stayBtn=document.getElementById("sessionStayBtn"),warnSecs=document.getElementById("sessionWarnSecs");var expired=false,warned=false,pinging=false,lastWrite=0,lastActivity=Date.now(),lastPing=Date.now(),timer=null;function rdNum(k){try{return Number(localStorage.getItem(k)||"0");}catch(_e){return 0;}}function wrNum(k,v){try{localStorage.setItem(k,String(v));}catch(_e){}}wrNum(storageKey,lastActivity);wrNum(pingKey,lastPing);function sync(){var a=rdNum(storageKey),p=rdNum(pingKey);if(a>lastActivity)lastActivity=a;if(p>lastPing)lastPing=p;}function hideWarn(){warned=false;if(warnModal)warnModal.classList.remove("open");}function triggerExpired(serverSaid){if(expired)return;expired=true;if(timer)clearInterval(timer);hideWarn();if(!serverSaid){fetch(timeoutUrl,{method:"GET",credentials:"same-origin"}).catch(function(){});}if(modal){modal.classList.add("open");}if(okBtn){okBtn.focus();}}function ping(){if(expired||pinging)return;pinging=true;lastPing=Date.now();wrNum(pingKey,lastPing);fetch(keepUrl,{method:"GET",credentials:"same-origin",cache:"no-store",headers:{"Accept":"application/json"}}).then(function(r){pinging=false;if(r.status===401)triggerExpired(true);}).catch(function(){pinging=false;});}function markActivity(){if(expired)return;var now=Date.now();lastActivity=now;if(now-lastWrite>=1000){lastWrite=now;wrNum(storageKey,now);}if(warned){hideWarn();ping();return;}if(now-lastPing>=pingEvery)ping();}function checkIdle(){if(expired)return;var now=Date.now();sync();var idle=now-lastActivity;if(idle>=timeoutMs){triggerExpired(false);return;}if(lastActivity>lastPing&&now-lastPing>=pingEvery)ping();if(idle>=timeoutMs-warnMs){if(!warned){warned=true;if(warnModal)warnModal.classList.add("open");if(stayBtn)stayBtn.focus();}if(warnSecs)warnSecs.textContent=String(Math.max(0,Math.ceil((timeoutMs-idle)/1000)));}else if(warned){hideWarn();}}["mousemove","mousedown","keydown","scroll","touchstart","click","input","change"].forEach(function(evt){document.addEventListener(evt,markActivity,{passive:true,capture:true});});window.addEventListener("storage",function(e){if(e.key===storageKey||e.key===pingKey)sync();});window.addEventListener("focus",checkIdle);document.addEventListener("visibilitychange",function(){if(!document.hidden)checkIdle();});document.addEventListener("keydown",function(e){if(expired&&e.key==="Escape"){e.preventDefault();}},true);if(stayBtn){stayBtn.addEventListener("click",function(){lastActivity=Date.now();wrNum(storageKey,lastActivity);hideWarn();ping();});}if(okBtn){okBtn.addEventListener("click",function(){window.location.href=loginUrl;});}timer=setInterval(checkIdle,1000);})();(function(){var maxPost='.hz_ini_bytes((string)ini_get('post_max_size')).',maxFile='.hz_ini_bytes((string)ini_get('upload_max_filesize')).',msg='.json_encode(upload_too_large_message()).',mb='.upload_limit_mb().';function ownMb(inp){var v=parseFloat(inp&&inp.getAttribute?(inp.getAttribute("data-max-mb")||""):"");return v>0?v:0;}function sizeOf(inp){var t=0,big=false,own=ownMb(inp),lim=own>0?own*1048576:maxFile;if(inp&&inp.files){for(var i=0;i<inp.files.length;i++){t+=inp.files[i].size;if(lim>0&&inp.files[i].size>lim)big=true;}}return{t:t,big:big,msg:own>0?"The file is too large (maximum "+own+" MB).":msg};}document.querySelectorAll(\'input[type="file"]\').forEach(function(inp){if(ownMb(inp))return;var n=document.createElement("div");n.className="small muted hz-max-size-note";n.textContent="Maximum file size: "+mb+" MB";var p=inp.parentNode;if(!p)return;if(p.classList&&p.classList.contains("upload-drop")){p.appendChild(n);}else{inp.insertAdjacentElement("afterend",n);}});document.addEventListener("change",function(e){var t=e.target;if(!t||t.type!=="file")return;var s=sizeOf(t);if(s.big||(maxPost>0&&s.t>maxPost)){(window.hzAlert||alert)(s.big?s.msg:msg);try{t.value="";}catch(_e){}}},true);document.addEventListener("submit",function(e){var f=e.target;if(!f||!f.querySelectorAll)return;var tot=0,big=false,bm=msg;f.querySelectorAll(\'input[type="file"]\').forEach(function(i){var s=sizeOf(i);tot+=s.t;if(s.big){big=true;bm=s.msg;}});if(big||(maxPost>0&&tot>maxPost)){e.preventDefault();e.stopImmediatePropagation();(window.hzAlert||alert)(big?bm:msg);}},true);})();</script>';
     }
     if (is_am_v3_layout()) {
         echo '</div>';
@@ -13636,14 +13657,15 @@ function render_recruiter_hr_dashboard(PDO $db, int $uid): void {
             $totalShortlisted += (int)$aj['my_shortlisted'];
         }
         $cntCompletedAll = $dashCounts['completed'];
-        echo '<div class="stats">';
+        echo '<style>#recDashStats{grid-template-columns:repeat(5,minmax(0,1fr));gap:14px}#recDashStats .card{padding:16px 18px!important;min-width:0}#recDashStats .card .muted{line-height:1.3}@media (max-width:1180px){#recDashStats{grid-template-columns:repeat(3,minmax(0,1fr))}}@media (max-width:720px){#recDashStats{grid-template-columns:repeat(2,minmax(0,1fr))}}@media (max-width:420px){#recDashStats{grid-template-columns:minmax(0,1fr)}}</style>';
+        echo '<div class="stats" id="recDashStats">';
         echo '<div class="card stat hz-card-link" role="button" tabindex="0" onclick="document.getElementById(\'assignedJobsList\').scrollIntoView({behavior:\'smooth\',block:\'start\'})" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();this.click();}"><span class="muted small">Assigned Jobs</span><strong>'.count($assignedJobs).'</strong></div>';
         echo '<a class="card stat hz-card-link" href="'.e(route_url('submitted-resumes')).'"><span class="muted small" title="Resumes you uploaded yourself (not removed from Job Match).">My uploads</span><strong>'.$dashCounts['mine'].'</strong></a>';
         echo '<div class="card stat" title="All resumes on your assigned jobs, uploaded by anyone in your organisation (not removed from Job Match)."><span class="muted small">Team (organisation)</span><strong>'.$dashCounts['team'].'</strong><span class="muted small">on your assigned jobs</span></div>';
         echo '<div class="card stat hz-card-link" id="qualRejStatCard" role="button" tabindex="0" onclick="openDashQualRejSection(\'qualified\')" onkeydown="if(event.key===\'Enter\'||event.key===\' \'){event.preventDefault();this.click();}"><span class="muted small"><span style="color:#065f46;font-weight:600">'.e(match_threshold_label(true)).'</span> / <span style="color:#b91c1c;font-weight:600">'.e(match_threshold_label(false)).'</span> <span class="muted">(team)</span></span><strong style="display:flex;align-items:baseline;gap:8px"><span style="color:#065f46" onclick="event.stopPropagation();openDashQualRejSection(\'qualified\')">'.$cntQualifiedAll.'</span><span class="muted" style="font-size:16px;font-weight:500">/</span><span style="color:#b91c1c" onclick="event.stopPropagation();openDashQualRejSection(\'rejected\')">'.$cntRejectedAll.'</span></strong></div>';
         echo '<a class="card stat hz-card-link" href="'.e(route_url('reports')).'"><span class="muted small" title="Team: resumes on your assigned jobs whose assessment is completed.">Assessments completed (team)</span><strong>'.$cntCompletedAll.'</strong></a>';
         echo '</div>';
-        echo '<script>function openDashQualRejSection(mode){var w=document.getElementById("dashboardSubmissionsWrap"),b=document.getElementById("dashboardSubmissionsBtn");if(w){w.style.display="block";if(b)b.classList.add("active");var tgt=document.getElementById(mode==="rejected"?"rejectedCandidatesPanel":"qualifiedCandidatesPanel")||w;tgt.scrollIntoView({behavior:"smooth",block:"start"});}}</script>';
+        echo '<script>function openDashQualRejSection(mode){var w=document.getElementById("dashboardSubmissionsWrap"),b=document.getElementById("dashboardSubmissionsBtn");if(w){w.style.display="block";if(b)b.classList.add("active");var qrId=mode==="rejected"?"rejectedCandidatesPanel":"qualifiedCandidatesPanel";if(window.hzTabShow)window.hzTabShow(qrId);var tgt=document.getElementById(qrId)||w;tgt.scrollIntoView({behavior:"smooth",block:"start"});}}</script>';
 
         $jdIcons = jd_assigned_meta_icons();
         $recJdPayload = [];
@@ -14417,7 +14439,7 @@ function render_role_templates_modals_and_js(array $templateData, array $dimensi
     echo '<form method="post" id="popupSaveTemplateForm" style="display:none"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="save-template"><input type="hidden" name="return_to" value="'.$ret.'"><input type="hidden" name="save_mode" id="popupSaveMode" value="new"><input type="hidden" name="template_id" id="popupTemplateId" value="0"><input type="hidden" name="role_title" id="popupRoleTitle"><input type="hidden" name="description" id="popupDescription"><input type="hidden" name="dimensions" id="popupDimensions"></form>';
     echo '<form method="post" id="popupDeleteTemplateForm" style="display:none"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="delete-template"><input type="hidden" name="return_to" value="'.$ret.'"><input type="hidden" name="template_id" id="popupDeleteTemplateId" value="0"></form>';
 
-    echo '<div id="allTemplatesModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="allTemplatesTitle"><div class="modal-dialog"><div class="modal-header"><h3 id="allTemplatesTitle">All Role Templates &amp; Dimensions</h3><div class="table-actions"><button type="button" class="btn-sm" onclick="openCreateTemplateModal()">+ Create New Template</button><button type="button" class="modal-close" onclick="closeAllTemplatesModal()" aria-label="Close">&times;</button></div></div><div class="modal-body"><div style="margin-bottom:14px"><input id="allTemplatesSearch" placeholder="Search templates, dimensions, or skills..." oninput="renderAllTemplatesModal()" style="margin:0"></div><div id="allTemplatesBody"></div></div><div class="modal-footer"><span class="muted small">View, edit, or delete templates and their dimensions &amp; skills.</span><button type="button" class="secondary btn-sm" onclick="closeAllTemplatesModal()">Close</button></div></div></div>';
+    echo '<div id="allTemplatesModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="allTemplatesTitle"><div class="modal-dialog"><div class="modal-header"><h3 id="allTemplatesTitle">All Role Templates &amp; Dimensions</h3><div class="table-actions"><button type="button" class="btn-sm" onclick="openCreateTemplateModal()">+ Create New Template</button><button type="button" class="modal-close" onclick="closeAllTemplatesModal()" aria-label="Close">&times;</button></div></div><div class="modal-body"><div style="margin-bottom:14px"><input id="allTemplatesSearch" placeholder="Search templates, dimensions, or skills..." oninput="allModalPage=1;renderAllTemplatesModal()" style="margin:0"></div><div id="allTemplatesBody"></div></div><div class="modal-footer"><span class="muted small">View, edit, or delete templates and their dimensions &amp; skills.</span><button type="button" class="secondary btn-sm" onclick="closeAllTemplatesModal()">Close</button></div></div></div>';
 
     echo '<div id="templateEditorModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="templateEditorHeading"><div class="modal-dialog"><div class="modal-header"><h3 id="templateEditorHeading">Create New Role Template</h3><button type="button" class="modal-close" onclick="closeTemplateEditorModal()" aria-label="Close">&times;</button></div><div class="modal-body">';
     echo '<div class="assessment-grid" style="grid-template-columns:1fr 1fr;margin-bottom:14px"><div><label for="modalTemplateTitle">Template Name</label><input id="modalTemplateTitle" placeholder="e.g. Senior Backend Engineer" style="margin-bottom:0"></div><div><label for="modalTemplateDesc">Description</label><input id="modalTemplateDesc" placeholder="Short description of this role template" style="margin-bottom:0"></div></div>';
@@ -14430,7 +14452,7 @@ function render_role_templates_modals_and_js(array $templateData, array $dimensi
     echo '<script>const activeSourceId=' . (int)$sourceId . ';const roleTemplateData=' . json_encode($templateData, JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT) . ';let matrix=' . json_encode($dimensions, JSON_HEX_TAG|JSON_HEX_AMP|JSON_HEX_APOS|JSON_HEX_QUOT) . ';';
     echo <<<'JS'
 let editorState = { mode: 'new', templateId: 0, dimensions: [], expandedDimIds: {}, editingDimId: null, editingSkillDimId: null, editingSkillId: null };
-let allModalExpandedDims = {};
+let allModalExpandedDims = {}, allModalPage = 1, allModalPer = 10;
 const rtIconEdit = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11 4H4a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7"/><path d="M18.5 2.5a2.121 2.121 0 0 1 3 3L12 15l-4 1 1-4 9.5-9.5z"/></svg>';
 const rtIconDelete = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/><line x1="10" y1="11" x2="10" y2="17"/><line x1="14" y1="11" x2="14" y2="17"/></svg>';
 const rtIconChevron = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg>';
@@ -14524,6 +14546,7 @@ function openAllTemplatesModal(initialFilter) {
         s.value = '';
     }
     allModalExpandedDims = {};
+    allModalPage = 1;
     renderAllTemplatesModal();
     document.getElementById('allTemplatesModal').classList.add('open');
 }
@@ -14544,8 +14567,11 @@ function renderAllTemplatesModal() {
         document.getElementById('allTemplatesBody').innerHTML = '<p class="muted">No templates match your search.</p>';
         return;
     }
+    const amPages = allModalPer > 0 ? Math.max(1, Math.ceil(list.length / allModalPer)) : 1;
+    if (allModalPage > amPages) allModalPage = amPages;
+    const pageList = allModalPer > 0 ? list.slice((allModalPage - 1) * allModalPer, allModalPage * allModalPer) : list;
     let html = '';
-    list.forEach(tpl => {
+    pageList.forEach(tpl => {
         const dims = Array.isArray(tpl.dimensions) ? tpl.dimensions : [];
         const skCount = dims.reduce((c, d) => c + (d.skills || []).length, 0);
         html += '<div class="tpl-card"><div class="kpi"><div><strong>' + esc(tpl.role_title) + '</strong> ' +
@@ -14589,7 +14615,11 @@ function renderAllTemplatesModal() {
         });
         html += '</div>';
     });
+    html += '<div id="allTemplatesPager"></div>';
     document.getElementById('allTemplatesBody').innerHTML = html;
+    if (window.hzListPager) hzListPager(document.getElementById('allTemplatesPager'), {total: list.length, page: allModalPage, per: allModalPer, label: 'templates',
+        onPage: function (p) { allModalPage = p; renderAllTemplatesModal(); const b = document.querySelector('#allTemplatesModal .modal-body'); if (b) b.scrollTop = 0; },
+        onPer: function (n) { allModalPer = n; allModalPage = 1; renderAllTemplatesModal(); }});
 }
 function toggleAllModalDim(dimKey) {
     allModalExpandedDims[dimKey] = !allModalExpandedDims[dimKey];
@@ -14624,7 +14654,7 @@ async function deleteTemplateDimensionFromAll(templateId, dimId) {
         openEditTemplateModal(templateId);
         editorState.dimensions = newDims;
         renderModalDimensions();
-        alert('Dimension removed. Adjust remaining dimension weights to total 100%, then click Save Template.');
+        (window.hzAlert||alert)('Dimension removed. Adjust remaining dimension weights to total 100%, then click Save Template.');
     }
 }
 function editTemplateSkillFromAll(templateId, dimId, skillId) {
@@ -14796,7 +14826,7 @@ function closeModalDimForm() {
 }
 function saveModalDimForm() {
     const name = document.getElementById('mDimName').value.trim();
-    if (!name) { alert('Enter a dimension name.'); return; }
+    if (!name) { (window.hzAlert||alert)('Enter a dimension name.'); return; }
     const weight = Math.max(1, parseInt(document.getElementById('mDimWeight').value || '25', 10));
     const target = Math.max(1, Math.min(100, parseInt(document.getElementById('mDimTarget').value || '80', 10)));
     const desc = document.getElementById('mDimDesc').value.trim();
@@ -14864,7 +14894,7 @@ function closeModalSkillForm() {
 }
 function saveModalSkillForm() {
     const name = document.getElementById('mSkillName').value.trim();
-    if (!name) { alert('Enter a skill name.'); return; }
+    if (!name) { (window.hzAlert||alert)('Enter a skill name.'); return; }
     const d = editorState.dimensions.find(x => x.id === editorState.editingSkillDimId);
     if (!d) return;
     if (!Array.isArray(d.skills)) d.skills = [];
@@ -14898,10 +14928,10 @@ async function deleteModalSkill(dimId, skillId) {
 }
 function submitModalTemplate() {
     const title = document.getElementById('modalTemplateTitle').value.trim();
-    if (!title) { alert('Enter a Template Name.'); document.getElementById('modalTemplateTitle').focus(); return; }
-    if (!editorState.dimensions.length) { alert('Add at least one dimension.'); return; }
+    if (!title) { (window.hzAlert||alert)('Enter a Template Name.'); document.getElementById('modalTemplateTitle').focus(); return; }
+    if (!editorState.dimensions.length) { (window.hzAlert||alert)('Add at least one dimension.'); return; }
     const w = modalTotalWeight();
-    if (w !== 100) { alert('Dimension weights must total 100%. Current total: ' + w + '%'); return; }
+    if (w !== 100) { (window.hzAlert||alert)('Dimension weights must total 100%. Current total: ' + w + '%'); return; }
     document.getElementById('popupSaveMode').value = editorState.mode;
     document.getElementById('popupTemplateId').value = String(editorState.templateId || 0);
     document.getElementById('popupRoleTitle').value = title;
@@ -15387,7 +15417,8 @@ if ($action === 'dashboard') {
         }
         $typeKey = !empty($tplRow['is_system']) ? 'system' : 'custom';
         $searchBlob = strtolower($tplRow['role_title'] . ' ' . $tplRow['description'] . ' ' . implode(' ', $dimNames));
-        echo '<tr class="rt-dir-row" data-type="'.$typeKey.'" data-search="'.e($searchBlob).'">';
+        $rtDirN = ($rtDirN ?? 0) + 1;
+        echo '<tr class="rt-dir-row" data-type="'.$typeKey.'" data-search="'.e($searchBlob).'"'.($rtDirN > 10 ? ' style="display:none"' : '').'>';
         echo '<td><span class="t1"><strong>'.e($tplRow['role_title']).'</strong></span></td>';
         echo '<td><div class="row" style="gap:6px;flex-wrap:nowrap;white-space:nowrap"><span class="num"><b>'.count($dims).'</b></span><button type="button" class="icon-action-btn rt-dim-view-btn" onclick="openRoleTemplateColModal('.$tplIdRow.',\'dimensions\')" title="View Dimensions Details" aria-label="View Dimensions Details">'.$rtIcons['view'].'</button></div></td>';
         echo '<td><div class="row" style="gap:6px;flex-wrap:nowrap;white-space:nowrap"><span class="num"><b>'.$skTotal.'</b></span><button type="button" class="icon-action-btn rt-skill-view-btn" onclick="openRoleTemplateColModal('.$tplIdRow.',\'skills\')" title="View Total Skills Details" aria-label="View Total Skills Details">'.$rtIcons['view'].'</button></div></td>';
@@ -15398,13 +15429,14 @@ if ($action === 'dashboard') {
         }
         echo '</div></td></tr>';
     }
-    echo '</tbody></table></div></div></section>';
+    echo '<tr id="rtDirEmpty" style="display:none"><td colspan="5" class="muted">No templates match the search or type.</td></tr>';
+    echo '</tbody></table></div><div id="rtDirPager"></div></div></section>';
     echo '<div id="roleTemplateColModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="rtColModalTitle" onclick="if(event.target===this)closeRoleTemplateColModal()">';
     echo '<div class="modal-dialog" style="width:min(760px,100%)"><div class="modal-header"><div><h3 id="rtColModalTitle" style="margin:0">Template Details</h3><div id="rtColModalMeta" class="muted small" style="margin-top:2px"></div></div><button type="button" class="modal-close" onclick="closeRoleTemplateColModal()" aria-label="Close">&times;</button></div>';
     echo '<div class="modal-body" id="rtColModalBody" style="background:#f8f7fc"></div>';
     echo '<div class="modal-footer"><button type="button" class="hz-btn hz-btn--primary" onclick="closeRoleTemplateColModal()">Close</button></div></div></div>';
     render_role_templates_modals_and_js($tplState['templateData'], $tplState['dimensions'], $sourceId, 'role-templates');
-    echo '<script>function filterRoleTemplatesDir(){var q=(document.getElementById("rtDirSearch").value||"").toLowerCase().trim();var tp=document.getElementById("rtDirTypeFilter").value;document.querySelectorAll(".rt-dir-row").forEach(function(tr){var okType=(tp==="all"||tr.getAttribute("data-type")===tp);var okSearch=(!q||(tr.getAttribute("data-search")||"").indexOf(q)>=0);tr.style.display=(okType&&okSearch)?"":"none";});}function closeRoleTemplateColModal(){var m=document.getElementById("roleTemplateColModal");if(m)m.classList.remove("open");}function toggleRtColDim(idx){var body=document.getElementById("rtColDimBody_"+idx),chev=document.getElementById("rtColDimChev_"+idx);if(!body)return;var nextOpen=body.style.display==="none";body.style.display=nextOpen?"block":"none";if(chev)chev.classList.toggle("open",nextOpen);}function openRoleTemplateColModal(tplId,mode){var tpl=(typeof roleTemplateData!=="undefined"?roleTemplateData:[]).find(function(t){return Number(t.id)===Number(tplId);});var title=document.getElementById("rtColModalTitle"),meta=document.getElementById("rtColModalMeta"),body=document.getElementById("rtColModalBody");if(!tpl||!body)return;var dims=Array.isArray(tpl.dimensions)?tpl.dimensions:[];var html="";if(mode==="skills"){var allSkills=[];dims.forEach(function(d){(d.skills||[]).forEach(function(sk){allSkills.push({dim:d.name||"Dimension",skill:sk});});});if(title)title.textContent=(tpl.role_title||"Role Template")+" — Total Skills";if(meta)meta.textContent=allSkills.length+" skill(s) across "+dims.length+" dimension(s)";if(!allSkills.length){html=\'<p class="muted">No skills configured in this template.</p>\';}else{html=\'<div class="hz-table-wrap"><div class="tw"><table class="hz-table"><thead><tr><th>Skill</th><th>Dimension</th><th>Proficiency</th><th>Importance</th><th>Format</th><th>Weight</th></tr></thead><tbody>\';allSkills.forEach(function(row){var s=row.skill||{};html+=\'<tr><td><strong>\'+esc(s.name||"")+\'</strong>\'+(s.description?\'<br><span class="muted small">\'+esc(s.description)+\'</span>\':"")+\'</td><td><span class="badge">\'+esc(row.dim)+\'</span></td><td>\'+esc(s.proficiency||"Intermediate")+\'</td><td>\'+esc(s.importance||"High")+\'</td><td>\'+esc(s.question_type||"MCQ")+\'</td><td><b>\'+Number(s.weight||0)+\'%</b></td></tr>\';});html+=\'</tbody></table></div></div>\';}}else{if(title)title.textContent=(tpl.role_title||"Role Template")+" — Dimensions";if(meta)meta.textContent=dims.length+" dimension(s) configured (click any dimension to expand skills)";if(!dims.length){html=\'<p class="muted">No dimensions configured in this template.</p>\';}else{dims.forEach(function(d,idx){var sks=Array.isArray(d.skills)?d.skills:[];var chips=sks.map(function(sk){return \'<span class="chip">\'+esc((sk&&sk.name)||"")+\'</span>\';}).join(" ");html+=\'<div class="tpl-card"><div class="dim-collapse-head" onclick="toggleRtColDim(\'+idx+\')"><div class="dim-collapse-title"><span id="rtColDimChev_\'+idx+\'" class="dim-chevron">\'+rtIconChevron+\'</span><strong>\'+esc(d.name||"Dimension")+\'</strong></div><div class="table-actions"><span class="badge">\'+Number(d.weight||0)+\'% Weight</span><span class="badge">Target: \'+Number(d.desired_score||75)+\'%</span><span class="badge">\'+sks.length+\' skill\'+(sks.length===1?"":"s")+\'</span></div></div><div id="rtColDimBody_\'+idx+\'" style="display:none;margin-top:8px">\'+(d.description?\'<div class="muted small" style="margin-bottom:6px">\'+esc(d.description)+\'</div>\':"")+(chips?\'<div style="display:flex;flex-wrap:wrap;gap:6px">\'+chips+\'</div>\':\'<span class="muted small">No skills configured in this dimension.</span>\')+\'</div></div>\';});}}body.innerHTML=html;document.getElementById("roleTemplateColModal").classList.add("open");}document.addEventListener("keydown",function(e){if(e.key==="Escape")closeRoleTemplateColModal();});</script>';
+    echo '<script>var rtDirPage=1,rtDirPer=10;function filterRoleTemplatesDir(keep){if(keep!==true)rtDirPage=1;var q=(document.getElementById("rtDirSearch").value||"").toLowerCase().trim();var tp=document.getElementById("rtDirTypeFilter").value;var rows=[].slice.call(document.querySelectorAll(".rt-dir-row")),m=rows.filter(function(tr){return (tp==="all"||tr.getAttribute("data-type")===tp)&&(!q||(tr.getAttribute("data-search")||"").indexOf(q)>=0);});var pages=rtDirPer>0?Math.max(1,Math.ceil(m.length/rtDirPer)):1;if(rtDirPage>pages)rtDirPage=pages;rows.forEach(function(tr){tr.style.display="none";});m.forEach(function(tr,i){if(rtDirPer<=0||(i>=(rtDirPage-1)*rtDirPer&&i<rtDirPage*rtDirPer))tr.style.display="";});var em=document.getElementById("rtDirEmpty");if(em)em.style.display=m.length?"none":"";if(window.hzListPager)hzListPager(document.getElementById("rtDirPager"),{total:m.length,page:rtDirPage,per:rtDirPer,label:"templates",onPage:function(p){rtDirPage=p;filterRoleTemplatesDir(true);var t=document.getElementById("roleTemplatesDirectoryPanel");if(t&&t.scrollIntoView)t.scrollIntoView({block:"start"});},onPer:function(n){rtDirPer=n;filterRoleTemplatesDir();}});}document.addEventListener("DOMContentLoaded",function(){filterRoleTemplatesDir(true);});function closeRoleTemplateColModal(){var m=document.getElementById("roleTemplateColModal");if(m)m.classList.remove("open");}function toggleRtColDim(idx){var body=document.getElementById("rtColDimBody_"+idx),chev=document.getElementById("rtColDimChev_"+idx);if(!body)return;var nextOpen=body.style.display==="none";body.style.display=nextOpen?"block":"none";if(chev)chev.classList.toggle("open",nextOpen);}function openRoleTemplateColModal(tplId,mode){var tpl=(typeof roleTemplateData!=="undefined"?roleTemplateData:[]).find(function(t){return Number(t.id)===Number(tplId);});var title=document.getElementById("rtColModalTitle"),meta=document.getElementById("rtColModalMeta"),body=document.getElementById("rtColModalBody");if(!tpl||!body)return;var dims=Array.isArray(tpl.dimensions)?tpl.dimensions:[];var html="";if(mode==="skills"){var allSkills=[];dims.forEach(function(d){(d.skills||[]).forEach(function(sk){allSkills.push({dim:d.name||"Dimension",skill:sk});});});if(title)title.textContent=(tpl.role_title||"Role Template")+" — Total Skills";if(meta)meta.textContent=allSkills.length+" skill(s) across "+dims.length+" dimension(s)";if(!allSkills.length){html=\'<p class="muted">No skills configured in this template.</p>\';}else{html=\'<div class="hz-table-wrap"><div class="tw"><table class="hz-table"><thead><tr><th>Skill</th><th>Dimension</th><th>Proficiency</th><th>Importance</th><th>Format</th><th>Weight</th></tr></thead><tbody>\';allSkills.forEach(function(row){var s=row.skill||{};html+=\'<tr><td><strong>\'+esc(s.name||"")+\'</strong>\'+(s.description?\'<br><span class="muted small">\'+esc(s.description)+\'</span>\':"")+\'</td><td><span class="badge">\'+esc(row.dim)+\'</span></td><td>\'+esc(s.proficiency||"Intermediate")+\'</td><td>\'+esc(s.importance||"High")+\'</td><td>\'+esc(s.question_type||"MCQ")+\'</td><td><b>\'+Number(s.weight||0)+\'%</b></td></tr>\';});html+=\'</tbody></table></div></div>\';}}else{if(title)title.textContent=(tpl.role_title||"Role Template")+" — Dimensions";if(meta)meta.textContent=dims.length+" dimension(s) configured (click any dimension to expand skills)";if(!dims.length){html=\'<p class="muted">No dimensions configured in this template.</p>\';}else{dims.forEach(function(d,idx){var sks=Array.isArray(d.skills)?d.skills:[];var chips=sks.map(function(sk){return \'<span class="chip">\'+esc((sk&&sk.name)||"")+\'</span>\';}).join(" ");html+=\'<div class="tpl-card"><div class="dim-collapse-head" onclick="toggleRtColDim(\'+idx+\')"><div class="dim-collapse-title"><span id="rtColDimChev_\'+idx+\'" class="dim-chevron">\'+rtIconChevron+\'</span><strong>\'+esc(d.name||"Dimension")+\'</strong></div><div class="table-actions"><span class="badge">\'+Number(d.weight||0)+\'% Weight</span><span class="badge">Target: \'+Number(d.desired_score||75)+\'%</span><span class="badge">\'+sks.length+\' skill\'+(sks.length===1?"":"s")+\'</span></div></div><div id="rtColDimBody_\'+idx+\'" style="display:none;margin-top:8px">\'+(d.description?\'<div class="muted small" style="margin-bottom:6px">\'+esc(d.description)+\'</div>\':"")+(chips?\'<div style="display:flex;flex-wrap:wrap;gap:6px">\'+chips+\'</div>\':\'<span class="muted small">No skills configured in this dimension.</span>\')+\'</div></div>\';});}}body.innerHTML=html;document.getElementById("roleTemplateColModal").classList.add("open");}document.addEventListener("keydown",function(e){if(e.key==="Escape")closeRoleTemplateColModal();});</script>';
     echo '<div class="row" style="gap:12px"><a class="hz-btn hz-btn--secondary" href="'.e(route_url('dashboard')).'">'.am_v3_svg('back', 16).'<span>My dashboard</span></a><a class="hz-btn hz-btn--secondary" href="'.e(route_url('opportunities')).'"><span>Opportunities</span></a></div>';
     layout_end();
 } elseif ($action === 'dimensions') {
@@ -15694,7 +15726,7 @@ if ($action === 'dashboard') {
     }
     $srSearch = trim((string)($_GET['q'] ?? ''));
     $srRoleSel = trim((string)($_GET['role'] ?? 'all')) ?: 'all';
-    $srStatusSel = in_array((string)($_GET['status'] ?? ''), ['eligible', 'shortlisted', 'selected'], true) ? (string)$_GET['status'] : 'all';
+    $srStatusSel = in_array((string)($_GET['status'] ?? ''), ['eligible', 'shortlisted', 'selected', 'shortsel'], true) ? (string)$_GET['status'] : 'all';
     $srData = fetch_resumes_database_page($db, current_user(), $srSearch, $srRoleSel, $srStatusSel, (int)($_GET['page'] ?? 1), 50);
     $ownResumes = $srData['rows'];
     $totalOwn = $srData['total'];
@@ -15724,9 +15756,14 @@ if ($action === 'dashboard') {
 
     layout_start('Resumes Database', $action); flash();
     echo '<div class="stats">';
-    echo '<div class="card stat"><span class="muted small">Active Submitted Resumes</span><strong>'.$totalOwn.'</strong></div>';
-    echo '<div class="card stat"><span class="muted small">Eligible for Reuse</span><strong style="color:#065f46">'.$eligibleOwn.'</strong></div>';
-    echo '<div class="card stat"><span class="muted small">Resume Shortlisted / Selected</span><strong style="color:#1d4ed8">'.$shortlistedSelOwn.'</strong></div>';
+    // Each card opens the Submitted Resumes list with the matching filter (the current one is outlined).
+    $srCard = static function (string $status, string $label, int $n, string $color, string $tip) use ($srStatusSel): string {
+        $on = $srStatusSel === $status;
+        return '<a class="card stat hz-card-link" href="' . e(route_url('submitted-resumes', $status === 'all' ? [] : ['status' => $status]) . '#submittedResumesPanel') . '" title="' . e($tip) . '"' . ($on ? ' aria-current="true" style="outline:2px solid var(--hz-primary,#5b3fd1);outline-offset:-2px"' : '') . '><span class="muted small">' . e($label) . '</span><strong' . ($color !== '' ? ' style="color:' . $color . '"' : '') . '>' . $n . '</strong></a>';
+    };
+    echo $srCard('all', 'Active Submitted Resumes', (int)$totalOwn, '', 'Show all submitted resumes');
+    echo $srCard('eligible', 'Eligible for Reuse', (int)$eligibleOwn, '#065f46', 'Show resumes still in the pipeline (eligible for reuse)');
+    echo $srCard('shortsel', 'Resume Shortlisted / Selected', (int)$shortlistedSelOwn, '#1d4ed8', 'Show resumes that are shortlisted or selected');
     echo '</div>';
 
     $srIcons = jd_assigned_meta_icons();
@@ -15741,7 +15778,7 @@ if ($action === 'dashboard') {
         echo '<option value="'.e($rfOpt).'"'.(strcasecmp($rfOpt, $srRoleSel) === 0 ? ' selected' : '').'>'.e($rfOpt).'</option>';
     }
     echo '</select>';
-    echo '<select id="srStatusFilter" name="status" onchange="this.form.submit()" style="margin:0"><option value="all">All Statuses</option><option value="eligible"'.($srStatusSel === 'eligible' ? ' selected' : '').'>In Pipeline</option><option value="shortlisted"'.($srStatusSel === 'shortlisted' ? ' selected' : '').'>Resume Shortlisted</option><option value="selected"'.($srStatusSel === 'selected' ? ' selected' : '').'>Selected</option></select>';
+    echo '<select id="srStatusFilter" name="status" onchange="this.form.submit()" style="margin:0"><option value="all">All Statuses</option><option value="eligible"'.($srStatusSel === 'eligible' ? ' selected' : '').'>In Pipeline</option><option value="shortlisted"'.($srStatusSel === 'shortlisted' ? ' selected' : '').'>Resume Shortlisted</option><option value="selected"'.($srStatusSel === 'selected' ? ' selected' : '').'>Selected</option><option value="shortsel"'.($srStatusSel === 'shortsel' ? ' selected' : '').'>Shortlisted or Selected</option></select>';
     echo '<button type="submit" class="secondary btn-sm" style="margin:0">Search</button>';
     echo '</form>';
 
@@ -15977,7 +16014,7 @@ if ($action === 'dashboard') {
         echo '<div class="panel" id="assessJobContext" style="margin-top:0;margin-bottom:16px;border-left:4px solid #d97706"><strong>No job selected.</strong> <span class="muted">Open a job from Job Match and click Proceed to Assessment to create links for it.</span></div>';
     }
     echo '<div id="assessmentSavedToast" class="flash success" style="display:none;margin-bottom:14px">Assessment saved. Click <strong>Send assessment links</strong> beside Edit Assessment to create links and email invitations to selected candidates.</div>';
-    echo '<div class="panel" style="margin-top:0"><div class="kpi" style="margin-bottom:10px"><div><h3 style="margin:0">Create links for uploaded candidates</h3><p class="muted small" style="margin:4px 0 0">Showing only shortlisted candidates from uploaded resumes</p></div><div class="table-actions"><button type="button" class="secondary btn-sm" id="clearSelectedCandsBtn">Clear All</button></div></div>';
+    echo '<div id="assessCreateLinksPanel" class="panel" style="margin-top:0" data-hz-tab="Create links" data-hz-tab-count="'.count($sourceCandidates).'"><div class="kpi" style="margin-bottom:10px"><div><h3 style="margin:0">Create links for uploaded candidates</h3><p class="muted small" style="margin:4px 0 0">Showing only shortlisted candidates from uploaded resumes</p></div><div class="table-actions"><button type="button" class="secondary btn-sm" id="clearSelectedCandsBtn">Clear All</button></div></div>';
     if (!$sourceCandidates) {
         echo '<p class="muted small" style="margin:0">No shortlisted candidates found for the active job description. Shortlist candidate(s) and click <strong>Proceed to Assessment</strong> on the <a href="'.e(route_url('match')).'">Job Match</a> page first.</p>';
     } else {
@@ -16079,7 +16116,7 @@ if ($action === 'dashboard') {
     $stmt->execute($invJobFilter > 0 ? [$uid, $invJobFilter] : [$uid]);
     $rows = $stmt->fetchAll();
     $invIcons = jd_assigned_meta_icons();
-    echo '<div class="panel" style="margin-top:16px"><div class="kpi" style="margin-bottom:14px"><div><h3 style="margin:0">Candidate assessment status</h3><p class="muted small" style="margin:4px 0 0">Manage assessment links, generated candidate portal credentials, evaluation status, and resend email invitations'.($activeAssessmentId > 0 ? ' for the active generated assessment.' : ' to candidates.').'</p></div><span class="badge">'.count($rows).' total</span></div>';
+    echo '<div id="assessStatusPanel" class="panel" style="margin-top:16px" data-hz-tab="Assessment status" data-hz-tab-count="'.count($rows).'"><div class="kpi" style="margin-bottom:14px"><div><h3 style="margin:0">Candidate assessment status</h3><p class="muted small" style="margin:4px 0 0">Manage assessment links, generated candidate portal credentials, evaluation status, and resend email invitations'.($activeAssessmentId > 0 ? ' for the active generated assessment.' : ' to candidates.').'</p></div><span class="badge">'.count($rows).' total</span></div>';
     $invJobOpts = '<option value="0"'.($invJobFilter === 0 ? ' selected' : '').'>All jobs</option>';
     $invJobSeen = false;
     foreach ($invJobs as $ij) {
@@ -16087,7 +16124,10 @@ if ($action === 'dashboard') {
         $invJobOpts .= '<option value="'.(int)$ij['id'].'"'.((int)$ij['id'] === $invJobFilter ? ' selected' : '').'>'.e((trim((string)$ij['job_ref_code']) !== '' ? trim((string)$ij['job_ref_code']).' — ' : '').(trim((string)$ij['role_or_topic']) ?: 'Job')).'</option>';
     }
     if ($invJobFilter > 0 && !$invJobSeen) $invJobOpts .= '<option value="'.$invJobFilter.'" selected>'.e($ctxJob ? ((trim((string)($ctxJob['job_ref_code'] ?? '')) !== '' ? trim((string)$ctxJob['job_ref_code']).' — ' : '').(trim((string)$ctxJob['role_or_topic']) ?: 'Job')) : 'Selected job').'</option>';
-    echo '<form method="get" action="'.e(route_url('assessment')).'" style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 12px"><label for="invJobFilter" class="small" style="margin:0;font-weight:600">Job</label><select id="invJobFilter" name="inv_job" onchange="this.form.submit()" style="max-width:420px;margin:0">'.$invJobOpts.'</select><noscript><button type="submit" class="secondary btn-sm">Show</button></noscript></form>';
+    echo '<style>#invJobForm{display:flex;align-items:center;gap:8px;flex-wrap:nowrap;margin:0 0 12px}#invJobForm label{margin:0!important;font-weight:600;line-height:38px;white-space:nowrap}#invJobForm select{height:38px;min-height:38px;margin:0!important;padding:0 32px 0 12px;border-radius:10px;font-size:14px;max-width:340px;min-width:200px}.hz-tf-toolbar #invJobForm{margin:0}</style>';
+    echo '<form id="invJobForm" method="get" action="'.e(route_url('assessment')).'"><label for="invJobFilter" class="small">Job</label><select id="invJobFilter" name="inv_job" onchange="this.form.submit()">'.$invJobOpts.'</select><noscript><button type="submit" class="secondary btn-sm">Show</button></noscript></form>';
+    // the table's search/filter bar is built by hz-table-filters.js; put the Job dropdown first in it
+    echo '<script>(function(){function mv(){var f=document.getElementById("invJobForm");if(!f)return true;var p=f.parentNode,tb=p?p.querySelector(".hz-tf-toolbar"):null;if(!tb)return false;tb.insertBefore(f,tb.firstChild);return true;}function go(){var n=0;(function t(){if(!mv()&&++n<40)setTimeout(t,50);})();}if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",go);else go();})();</script>';
     echo '<div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search candidate or email...','cols'=>['Status','Portal Login','Email Status','Evaluation Status']]).'><tr><th>Name</th><th>Job</th><th>Email</th><th>Status</th><th>Portal Login</th><th>Email Status</th><th>Assessment Link</th><th>Evaluation Status</th><th>Actions</th></tr>';
     foreach($rows as $row){
         $statusVal = (string)($row['status'] ?: 'pending');
@@ -16147,7 +16187,7 @@ if ($action === 'dashboard') {
             echo '<td><div class="table-actions" style="flex-wrap:nowrap"><form id="resend_form_'.(int)$row['id'].'" class="resend-invite-form" data-email-input="resend_email_'.(int)$row['id'].'" data-email-err="resend_email_err_'.(int)$row['id'].'" method="post" style="margin:0" novalidate><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="resend-invitation"><input type="hidden" name="invitation_id" value="'.(int)$row['id'].'">';
             if (!$needsRealEmail) echo '<input type="hidden" name="candidate_email" value="'.e($emailVal).'">';
             echo '<button type="submit" class="icon-action-btn" title="Resend Email" aria-label="Resend Email">'.$invIcons['resend'].'</button></form>';
-            echo '<form method="post" style="margin:0"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="extend-invitation"><input type="hidden" name="invitation_id" value="'.(int)$row['id'].'"><button type="submit" class="secondary btn-sm" title="Give the candidate '.INVITATION_VALID_DAYS.' more days to open this link">Extend '.INVITATION_VALID_DAYS.' days</button></form>';
+            echo '<form method="post" style="margin:0"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="extend-invitation"><input type="hidden" name="invitation_id" value="'.(int)$row['id'].'"><button type="submit" class="icon-action-btn" title="Extend link: give the candidate '.INVITATION_VALID_DAYS.' more days to open it" aria-label="Extend link by '.INVITATION_VALID_DAYS.' days"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><path d="M16 2v4M8 2v4M3 10h18M12 13v6M9 16h6"/></svg></button></form>';
             if ($evalRepIdInv > 0) {
                 echo render_open_report_btn($evalRepIdInv, $invIcons['report'], 'icon-action-btn', true, 'View Evaluation Report');
             }
@@ -16960,7 +17000,7 @@ JS;
     echo '</section>';
     // ADM-04: the Users table scrolls inside its card (Actions stay reachable); role changes are confirmed.
     echo '<style>.sec3 .tw{overflow-x:auto;max-width:100%}</style>';
-    echo '<script>function hzfRoleConfirm(f,name,oldLbl){var s=f.querySelector("select[name=role]");if(!s)return true;var nw=s.options[s.selectedIndex].text;if(nw===oldLbl){alert(name+" already has the role "+oldLbl+".");return false;}var msg="Change "+name+" from "+oldLbl+" to "+nw+"?";if(/admin/i.test(nw)&&!/admin/i.test(oldLbl))msg+="\n\nWarning: this gives "+name+" full Admin rights (all organisations, users and settings).";else if(/admin/i.test(oldLbl)&&!/admin/i.test(nw))msg+="\n\nWarning: this removes Admin rights from "+name+".";return hzConfirmForm(f,msg,null,{ok:"Change role"});}</script>';
+    echo '<script>function hzfRoleConfirm(f,name,oldLbl){var s=f.querySelector("select[name=role]");if(!s)return true;var nw=s.options[s.selectedIndex].text;if(nw===oldLbl){(window.hzAlert||alert)(name+" already has the role "+oldLbl+".");return false;}var msg="Change "+name+" from "+oldLbl+" to "+nw+"?";if(/admin/i.test(nw)&&!/admin/i.test(oldLbl))msg+="\n\nWarning: this gives "+name+" full Admin rights (all organisations, users and settings).";else if(/admin/i.test(oldLbl)&&!/admin/i.test(nw))msg+="\n\nWarning: this removes Admin rights from "+name+".";return hzConfirmForm(f,msg,null,{ok:"Change role"});}</script>';
     layout_end();
 } elseif ($action === 'client-master') {
     if (!role_allows(['admin'])) { http_response_code(403); layout_start('Access denied', $action); echo '<p>Only Admins can manage clients.</p>'; layout_end(); exit; }
@@ -16990,7 +17030,8 @@ JS;
             'notify_candidates' => $ntf ? "Stop emailing candidates of {$c['name']} about interviews? Account Managers must then tell candidates about scheduled, rescheduled and cancelled interviews themselves. {$fxJobsTxt}" : "Email candidates of {$c['name']} when an interview is Scheduled, Rescheduled or Cancelled? {$fxJobsTxt}",
             'is_active' => $act ? "Deactivate {$c['name']}? It can no longer be chosen for new job roles; existing job roles keep it. {$fxJobsTxt}" : "Activate {$c['name']}? It can be chosen for new job roles again.",
         ];
-        $btn = static fn(string $field, int $val, string $label): string => '<form method="post" style="display:inline;margin:0" data-hz-confirm="' . e($fxAsk[$field] ?? 'Change this setting?') . '"><input type="hidden" name="_csrf" value="' . $csrf . '"><input type="hidden" name="_action" value="admin-client-update"><input type="hidden" name="client_id" value="' . $cid . '"><input type="hidden" name="field" value="' . $field . '"><input type="hidden" name="value" value="' . $val . '"><button type="submit" class="secondary btn-sm">' . $label . '</button></form> ';
+        $fxOk = ['interviews_required' => $req ? 'Turn off' : 'Turn on', 'notify_candidates' => $ntf ? 'Stop emails' : 'Send emails', 'is_active' => $act ? 'Deactivate' : 'Activate'];
+        $btn = static fn(string $field, int $val, string $label): string => '<form method="post" style="display:inline;margin:0" data-hz-confirm="' . e($fxAsk[$field] ?? 'Change this setting?') . '" data-hz-confirm-ok="' . e($fxOk[$field] ?? 'Confirm') . '"><input type="hidden" name="_csrf" value="' . $csrf . '"><input type="hidden" name="_action" value="admin-client-update"><input type="hidden" name="client_id" value="' . $cid . '"><input type="hidden" name="field" value="' . $field . '"><input type="hidden" name="value" value="' . $val . '"><button type="submit" class="secondary btn-sm">' . $label . '</button></form> ';
         echo '<tr><td><strong>' . e((string)$c['name']) . '</strong>' . (strcasecmp((string)$c['name'], jd_default_client_name()) === 0 ? ' <span class="muted small">(default)</span>' : '') . '</td>';
         echo '<td><span class="badge" style="' . ($req ? 'background:#eaf2ff!important;color:#1d4ed8!important' : 'background:#f1f5f9!important;color:#475569!important') . '">' . ($req ? 'Yes' : 'No') . '</span></td>';
         echo '<td><span class="badge" style="' . ($ntf ? 'background:#eaf2ff!important;color:#1d4ed8!important' : 'background:#f1f5f9!important;color:#475569!important') . '">' . ($ntf ? 'Yes' : 'No') . '</span></td>';
@@ -17160,7 +17201,7 @@ JS;
         $rows = array_values(array_filter($rows, static fn(array $r): bool => user_can_access_source($db, (int)$r['source_id'])));
     }
     $csrf = e(csrf_token());
-    echo '<section class="sec3"><div class="sh"><span class="si" style="background:#fee4e2;color:#b91c1c">' . am_v3_svg('reports', 20) . '</span><div class="tdm sp"><h2>Rejected and Offer Declined candidates</h2><span class="cap">Reopening restores the status the candidate had before closing. Every reopen is written to the audit log and the team is notified.</span></div></div>';
+    echo '<section class="sec3" id="closedRejectedCandidates" data-hz-tab="Rejected &amp; Offer Declined" data-hz-tab-count="' . count($rows) . '"><div class="sh"><span class="si" style="background:#fee4e2;color:#b91c1c">' . am_v3_svg('reports', 20) . '</span><div class="tdm sp"><h2>Rejected and Offer Declined candidates</h2><span class="cap">Reopening restores the status the candidate had before closing. Every reopen is written to the audit log and the team is notified.</span></div></div>';
     ob_start(); // PERF-06
     echo '<div class="tw"><table class="hz-table"' . hz_filter_attr(['search' => 'Search candidate, job or reason...', 'cols' => ['Status', 'Client']]) . '><thead><tr><th>Candidate</th><th>Job Role</th><th>Client</th><th>Status</th><th>Reason</th><th>Closed by</th><th>Closed on</th><th>Reopen</th></tr></thead><tbody>';
     if (!$rows) {
@@ -17182,7 +17223,7 @@ JS;
         $fxDq = array_values(array_filter($fxDq, static fn(array $r): bool => user_can_access_source($db, (int)$r['source_id'])));
     }
     $fxCsrf = e(csrf_token());
-    echo '<section class="sec3" id="disqualifiedCandidates"><div class="sh"><span class="si" style="background:#fee4e2;color:#b91c1c">' . am_v3_svg('reports', 20) . '</span><div class="tdm sp"><h2>Disqualified candidates</h2><span class="cap">Candidates disqualified during recruiter screening. Reinstate returns the candidate to the status before disqualification (Pending when it is not known); the reason is written to the audit log.</span></div></div>';
+    echo '<section class="sec3" id="disqualifiedCandidates" data-hz-tab="Disqualified" data-hz-tab-count="' . count($fxDq) . '"><div class="sh"><span class="si" style="background:#fee4e2;color:#b91c1c">' . am_v3_svg('reports', 20) . '</span><div class="tdm sp"><h2>Disqualified candidates</h2><span class="cap">Candidates disqualified during recruiter screening. Reinstate returns the candidate to the status before disqualification (Pending when it is not known); the reason is written to the audit log.</span></div></div>';
     ob_start(); // PERF-06
     echo '<div class="tw"><table class="hz-table"' . hz_filter_attr(['search' => 'Search candidate or job...']) . '><thead><tr><th>Candidate</th><th>Job Role</th><th>Client</th><th>Status</th><th>Reason</th><th>Disqualified by</th><th>Disqualified on</th><th>Reinstate</th></tr></thead><tbody>';
     if (!$fxDq) {
@@ -17447,7 +17488,7 @@ JS;
         $recentStmt=$db->prepare("SELECT STRAIGHT_JOIN r.id,r.candidate_name,r.total_score,r.max_score,r.job_knowledge_match,r.is_onboarded,r.is_selected,r.offer_status,r.closed_reason,r.onboarding_decision,r.created_at,u.full_name AS owner_name,u.email AS owner_email,u.role AS owner_role,j.role_or_topic FROM candidate_evaluation_reports r $execJoins JOIN users u ON u.id = $execOwner WHERE u.role IN ($rolePlaceholders){$execUScope}{$execJScope} ORDER BY r.id DESC LIMIT 10");
         $recentStmt->execute($visibleRoles);
         $recent=$recentStmt->fetchAll();
-        echo '<div class="panel" data-hz-tab="Recent Team Submissions" data-hz-tab-count="'.count($recent).'"><div class="kpi" style="margin-bottom:12px"><h2 style="margin:0">Recent Team Submissions</h2><a class="btn secondary btn-sm" href="'.e(route_url('team-matrix')).'">Open Team Matrix</a></div><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search candidate, job role or team member...','cols'=>[['col'=>'Job Role','mode'=>'text'],['col'=>'Team Member','mode'=>'text'],'Role','Status']]).'><tr><th>Candidate</th><th>Job Role</th><th>Team Member</th><th>Role</th><th>Score</th><th>Job Match</th><th>Status</th><th>Date</th></tr>';
+        echo '<div id="execRecentSubmissionsPanel" class="panel" data-hz-tab-start="first" data-hz-tab="Recent Team Submissions" data-hz-tab-count="'.count($recent).'"><div class="kpi" style="margin-bottom:12px"><h2 style="margin:0">Recent Team Submissions</h2><a class="btn secondary btn-sm" href="'.e(route_url('team-matrix')).'">Open Team Matrix</a></div><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search candidate, job role or team member...','cols'=>[['col'=>'Job Role','mode'=>'text'],['col'=>'Team Member','mode'=>'text'],'Role','Status']]).'><tr><th>Candidate</th><th>Job Role</th><th>Team Member</th><th>Role</th><th>Score</th><th>Job Match</th><th>Status</th><th>Date</th></tr>';
         foreach($recent as $row){
             $dec = strtolower(trim((string)($row['onboarding_decision'] ?? '')));
             $onbBadge = report_pipeline_status_badge($row); // AM-09: shared status labels
@@ -17459,6 +17500,7 @@ JS;
         $recentResStmt = $db->prepare("SELECT STRAIGHT_JOIN cr.id, cr.candidate_name, cr.candidate_email, cr.screening_status, cr.assessment_status, cr.created_at, u.full_name AS uploader_name, u.email AS uploader_email, u.role AS uploader_role, j.role_or_topic, (SELECT m.match_score FROM job_match_results m WHERE m.candidate_resume_id=cr.id ORDER BY m.id DESC LIMIT 1) AS match_score FROM candidate_resumes cr JOIN jd_uploads j ON j.id=cr.source_material_id JOIN users u ON u.id=cr.uploaded_by_user_id WHERE u.role IN ($rolePlaceholders){$execUScope}{$execJScope} ORDER BY cr.id DESC LIMIT 10");
         $recentResStmt->execute($visibleRoles);
         $recentResRows = $recentResStmt->fetchAll();
+        ob_start();
         echo '<div id="execRecentResumesPanel" class="panel" style="margin-top:18px" data-hz-tab="Recent Resume Submissions" data-hz-tab-count="'.count($recentResRows).'"><div class="kpi" style="margin-bottom:12px"><h2 style="margin:0">Recent Candidate Resume Submissions</h2><span class="badge">'.$resumeUploadCount.' total upload(s)</span></div><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search candidate, job role or submitter...','cols'=>[['col'=>'Job Role','mode'=>'text'],['col'=>'Submitted By','mode'=>'text'],'Role','Screening Status','Assessment Status']]).'><tr><th>Candidate</th><th>Job Role</th><th>Submitted By</th><th>Role</th><th>Job Match</th><th>Screening Status</th><th>Assessment Status</th><th>Date</th></tr>';
         foreach ($recentResRows as $rr) {
             $mPct = $rr['match_score'] !== null ? round((float)$rr['match_score'], 1).'%' : 'Pending';
@@ -17466,7 +17508,10 @@ JS;
         }
         if (!$recentResRows) echo '<tr><td colspan="8" class="muted">No resume submissions yet.</td></tr>';
         echo '</table></div></div>';
+        echo hz_tab_lazy((string)ob_get_clean());
+        ob_start();
         $renderExecPendingSlaPanel($db, $visibleRoles, 'execUnsubmittedSlaPanel');
+        echo hz_tab_lazy((string)ob_get_clean());
         layout_end();
     } elseif ($action === 'team-matrix') {
         layout_start('Team Matrix & Performance', $action); flash();
@@ -17574,7 +17619,8 @@ JS;
         }
         echo '</div>';
 
-        echo '<div class="panel" style="margin-top:18px" data-hz-tab="Team Matrix" data-hz-tab-count="'.count($teamRows).'"><form method="get" action="'.e(route_url('team-matrix')).'" class="template-toolbar" style="margin-top:0;margin-bottom:14px"><div style="flex:1;min-width:200px"><label>Search Team Member</label><input name="q" value="'.e($searchQ).'" placeholder="Name, email, or organization..." style="margin-bottom:0"></div><div style="min-width:180px"><label>Hierarchy Role</label><select name="role_filter" style="margin-bottom:0"><option value="all">All Visible Roles</option>';
+        ob_start();
+        echo '<div id="teamMatrixPanel" class="panel" style="margin-top:18px" data-hz-tab-start="none" data-hz-tab="Team Matrix" data-hz-tab-count="'.count($teamRows).'"><form method="get" action="'.e(route_url('team-matrix')).'" class="template-toolbar" style="margin-top:0;margin-bottom:14px"><div style="flex:1;min-width:200px"><label>Search Team Member</label><input name="q" value="'.e($searchQ).'" placeholder="Name, email, or organization..." style="margin-bottom:0"></div><div style="min-width:180px"><label>Hierarchy Role</label><select name="role_filter" style="margin-bottom:0"><option value="all">All Visible Roles</option>';
         foreach ($visibleRoles as $vr) {
             echo '<option value="'.e($vr).'"'.($filterRole===$vr?' selected':'').'>'.e(role_display_label($vr)).'</option>';
         }
@@ -17601,6 +17647,7 @@ JS;
         }
         if (!$teamRows) echo '<tr><td colspan="10" class="muted">No team members found for this hierarchy scope.</td></tr>';
         echo '</table></div></div>';
+        echo hz_tab_lazy((string)ob_get_clean());
 
         $candStmt = $db->prepare("SELECT r.id, r.candidate_name, r.total_score, r.max_score, r.job_knowledge_match, r.communication_score, r.is_onboarded, r.is_selected, r.offer_status, r.closed_reason, r.onboarding_decision, r.created_at, u.full_name AS owner_name, u.email AS owner_email, u.role AS owner_role, j.role_or_topic
             FROM candidate_evaluation_reports r
@@ -17611,7 +17658,8 @@ JS;
         $candStmt->execute($activeRoles);
         $candRows = $candStmt->fetchAll();
 
-        echo '<div class="panel" data-hz-tab="Candidate Recruitment Performance" data-hz-tab-count="'.count($candRows).'"><h3 style="margin-top:0">Candidate Recruitment Performance</h3><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search candidate, job role or submitter...','cols'=>[['col'=>'Job Role','mode'=>'text'],['col'=>'Submitted By','mode'=>'text'],'Hierarchy Role','Status']]).'><tr><th>Candidate</th><th>Job Role</th><th>Submitted By</th><th>Hierarchy Role</th><th>Assessment Score</th><th>Job Match</th><th>Status</th><th>Action</th></tr>';
+        ob_start();
+        echo '<div id="candidatePerformancePanel" class="panel" data-hz-tab="Candidate Recruitment Performance" data-hz-tab-count="'.count($candRows).'"><h3 style="margin-top:0">Candidate Recruitment Performance</h3><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search candidate, job role or submitter...','cols'=>[['col'=>'Job Role','mode'=>'text'],['col'=>'Submitted By','mode'=>'text'],'Hierarchy Role','Status']]).'><tr><th>Candidate</th><th>Job Role</th><th>Submitted By</th><th>Hierarchy Role</th><th>Assessment Score</th><th>Job Match</th><th>Status</th><th>Action</th></tr>';
         foreach ($candRows as $cr) {
             $pct = (float)$cr['max_score'] > 0 ? round(((float)$cr['total_score'] / (float)$cr['max_score']) * 100, 1) : 0.0;
             $dec = strtolower(trim((string)($cr['onboarding_decision'] ?? '')));
@@ -17629,6 +17677,7 @@ JS;
         }
         if (!$candRows) echo '<tr><td colspan="8" class="muted">No candidate submissions found in this hierarchy yet.</td></tr>';
         echo '</table></div></div>';
+        echo hz_tab_lazy((string)ob_get_clean());
         layout_end();
     } elseif($action==='recruiters-list'){
         layout_start('Recruiters Directory',$action);
@@ -17662,7 +17711,7 @@ JS;
             return true;
         }));
 
-        echo '<div class="panel" style="margin-bottom:18px"><div class="kpi" style="margin-bottom:12px"><div><h3 style="margin:0">Team &amp; Recruiters Directory</h3><p class="muted small" style="margin:4px 0 0">Browse '.e($dirWho).' in card view with role, status, and search filters.</p></div><span class="badge">'.count($rows).' member(s)</span></div>';
+        echo '<div class="panel" style="margin-bottom:18px"><div class="kpi" style="margin-bottom:12px"><div><h3 style="margin:0">Team &amp; Recruiters Directory</h3><p class="muted small" style="margin:4px 0 0">Browse '.e($dirWho).' in card or list view with role, status and search filters.</p></div><div class="row" style="gap:10px;align-items:center;flex-wrap:wrap"><div class="hz-view-toggle" role="group" aria-label="Directory view"><button type="button" data-dir-view="cards" aria-pressed="true"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><rect x="1" y="1" width="6" height="6" rx="1.5"/><rect x="9" y="1" width="6" height="6" rx="1.5"/><rect x="1" y="9" width="6" height="6" rx="1.5"/><rect x="9" y="9" width="6" height="6" rx="1.5"/></svg>Cards</button><button type="button" data-dir-view="list" aria-pressed="false"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><rect x="1" y="2" width="14" height="2.5" rx="1"/><rect x="1" y="6.75" width="14" height="2.5" rx="1"/><rect x="1" y="11.5" width="14" height="2.5" rx="1"/></svg>List</button></div><span class="badge">'.count($rows).' member(s)</span></div></div>';
         echo '<form method="post" class="dir-filter-bar"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="filter-directory">';
         echo '<div><label for="dirSearchInput">Search Name, Email, or Organization</label><input id="dirSearchInput" name="q" value="'.e($qFilter).'" placeholder="Search by name, email, or organization..." style="margin-bottom:0"></div>';
         echo '<div><label for="dirRoleSelect">Role</label><select id="dirRoleSelect" name="role" style="margin-bottom:0"><option value="all">All Roles</option>';
@@ -17700,7 +17749,7 @@ JS;
                 $statusBadge = !empty($row['is_active'])
                     ? '<span class="badge" style="background:#ecfdf5!important;color:#065f46!important">Active</span>'
                     : '<span class="badge" style="background:#fee4e2!important;color:#b91c1c!important">Inactive</span>';
-                echo '<div class="dir-card">';
+                echo '<div class="dir-card dir-card--'.e((string)preg_replace('/[^a-z_]/', '', (string)$row['role'])).(empty($row['is_active']) ? ' is-inactive' : '').'">';
                 echo '<div class="dir-card-head">'.$avatarHtml.'<div style="flex:1;min-width:0"><strong style="display:block;font-size:15px;color:#0f172a;white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'.e($dispName).'</strong><div class="muted small" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis">'.e((string)$row['email']).'</div></div>'.$statusBadge.'</div>';
                 echo '<div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center"><span class="badge">'.e(role_display_label((string)$row['role'])).'</span>'.(!empty($row['organization_name']) ? '<span class="chip">'.e((string)$row['organization_name']).'</span>' : '').'</div>';
                 echo '<div class="dir-card-kpis">';
@@ -17714,7 +17763,36 @@ JS;
                 echo '</div></div>';
             }
             echo '</div>';
+            // List view: the same members and figures as the cards, one row each.
+            echo '<div id="recruitersListView" class="panel" style="display:none;padding:0;overflow:hidden"><div style="overflow-x:auto"><table class="hz-table dir-list-table" aria-label="Team members"><thead><tr><th>Team member</th><th>Role</th><th>Organisation</th><th>Status</th><th title="Assigned job descriptions">JDs</th><th>Resumes</th><th>Assessments</th><th>Selected</th><th>Onboarded</th><th>Performance</th></tr></thead><tbody>';
+            foreach ($rows as $row) {
+                $dispName = trim((string)($row['full_name'] ?: $row['email']));
+                $dirRoleKey = (string)preg_replace('/[^a-z_]/', '', (string)$row['role']);
+                echo '<tr class="dir-row dir-card--' . e($dirRoleKey) . (empty($row['is_active']) ? ' is-inactive' : '') . '"><td><div style="display:flex;align-items:center;gap:10px;min-width:220px">' . profile_avatar_html((string)($row['profile_image'] ?? ''), $dispName, 'style="width:36px;height:36px;border-radius:50%;object-fit:cover;flex:none"', '<span class="dir-avatar dir-avatar--sm">' . e(user_initials($dispName)) . '</span>') . '<div style="min-width:0"><strong style="color:#0f172a">' . e($dispName) . '</strong><div class="muted small">' . e((string)$row['email']) . '</div></div></div></td>';
+                echo '<td><span class="badge dir-role-badge">' . e(role_display_label((string)$row['role'])) . '</span></td><td>' . e((string)($row['organization_name'] ?: '—')) . '</td>';
+                echo '<td>' . (!empty($row['is_active']) ? '<span class="badge" style="background:#ecfdf5!important;color:#065f46!important">Active</span>' : '<span class="badge" style="background:#fee4e2!important;color:#b91c1c!important">Inactive</span>') . '</td>';
+                echo '<td class="num">' . (int)$row['assigned_jds'] . '</td><td class="num"><strong>' . (int)$row['uploads_count'] . '</strong></td><td class="num"><strong>' . (int)$row['submitted_count'] . '</strong></td><td class="num">' . (int)$row['selected_count'] . '</td><td class="num"><strong>' . (int)$row['onboarded_count'] . '</strong></td>';
+                echo '<td><form method="post" style="margin:0"><input type="hidden" name="_csrf" value="' . e(csrf_token()) . '"><input type="hidden" name="_action" value="filter-performance"><input type="hidden" name="period_type" value="yearly"><input type="hidden" name="member_id" value="' . (int)$row['id'] . '"><button type="submit" class="icon-action-btn" title="View Performance" aria-label="View performance of ' . e($dispName) . '">' . jd_assigned_meta_icons()['view'] . '</button></form></td></tr>';
+            }
+            echo '</tbody></table></div></div>';
         }
+        // Cards are the default view; the choice is kept while this browser tab stays open (filters reload the page).
+        echo '<style>.dir-cards-grid{grid-template-columns:repeat(auto-fill,minmax(300px,1fr))!important;gap:18px!important}'
+            . '.dir-card{--dir-accent:#7659d9;position:relative;border:1px solid #e2dcf5!important;border-top:4px solid var(--dir-accent)!important;border-radius:16px!important;box-shadow:0 2px 10px rgba(40,24,110,.08)!important;transition:box-shadow .15s ease,transform .15s ease}'
+            . '.dir-card:hover{box-shadow:0 12px 28px rgba(40,24,110,.15)!important;transform:translateY(-2px)}'
+            . '.dir-card--hr{--dir-accent:#0f8f82}.dir-card--recruiter{--dir-accent:#2f6fde}.dir-card.is-inactive{--dir-accent:#a8a3b8;background:#fbfafd!important}'
+            . '.dir-card .dir-card-head .dir-avatar{width:48px;height:48px;font-size:16px;background:var(--dir-accent)!important;color:#fff!important}'
+            . '.dir-card .dir-card-head strong{font-size:16px!important}.dir-card.is-inactive .dir-card-head strong{color:#6b6880!important}'
+            . '.dir-card .badge:first-child{background:color-mix(in srgb,var(--dir-accent) 12%,#fff)!important;color:var(--dir-accent)!important;font-weight:700}'
+            . '.dir-card-kpis{background:#f7f5fd!important;border-color:#e7e2f6!important;padding:12px 8px!important}'
+            . '.dir-card-kpis strong{font-size:22px!important;line-height:1.15;color:#2b1d6b!important}.dir-card-kpis span{font-size:12px!important;font-weight:600;color:#5d5975!important}'
+            . '.dir-row{--dir-accent:#7659d9}.dir-row.dir-card--hr{--dir-accent:#0f8f82}.dir-row.dir-card--recruiter{--dir-accent:#2f6fde}.dir-row.is-inactive{--dir-accent:#a8a3b8}'
+            . '.dir-row .dir-avatar{background:var(--dir-accent)!important;color:#fff!important}.dir-row .dir-role-badge{background:color-mix(in srgb,var(--dir-accent) 12%,#fff)!important;color:var(--dir-accent)!important;font-weight:700}'
+            . '.dir-avatar--sm{width:36px!important;height:36px!important;font-size:13px}.dir-list-table td.num{text-align:center}.dir-list-table th{white-space:nowrap}.dir-list-table th,.dir-list-table td{padding:10px 10px!important}.dir-list-table td:first-child>div{min-width:200px!important}'
+            . '.hz-view-toggle{display:inline-flex;gap:2px;border:1px solid #d9d3f0;border-radius:999px;padding:3px;background:#fff}'
+            . '.hz-view-toggle button{min-height:32px;padding:0 14px;border:0!important;border-radius:999px!important;background:transparent!important;color:#4b3f72!important;box-shadow:none!important;font-weight:600;display:inline-flex;align-items:center;gap:6px;cursor:pointer}'
+            . '.hz-view-toggle button[aria-pressed="true"]{background:var(--hz-primary,#5b3fd1)!important;color:#fff!important}.hz-view-toggle button:focus-visible{outline:2px solid #3b2a85;outline-offset:2px}</style>';
+        echo '<script>(function(){var g=document.getElementById("recruitersCardsGrid"),l=document.getElementById("recruitersListView"),bs=[].slice.call(document.querySelectorAll("[data-dir-view]"));function set(v,save){if(v!=="list")v="cards";if(g)g.style.display=v==="cards"?"":"none";if(l)l.style.display=v==="list"?"":"none";bs.forEach(function(b){b.setAttribute("aria-pressed",b.getAttribute("data-dir-view")===v?"true":"false");});if(save){try{sessionStorage.setItem("hz_dir_view",v);}catch(_e){}}}bs.forEach(function(b){b.addEventListener("click",function(){set(b.getAttribute("data-dir-view"),true);});});var v="cards";try{v=sessionStorage.getItem("hz_dir_view")||"cards";}catch(_e){}set(v,false);})();</script>';
         layout_end();
     } else{
         layout_start('Performance',$action);
@@ -17858,7 +17936,8 @@ JS;
         echo '<a class="card stat hz-card-link" href="'.e(route_url('onboarding-feedback')).'"><span class="muted small" title="'.e(pipeline_count_tip('onboarded')).'">Onboarded</span><strong>'.$totOnbCount.'</strong></a>';
         echo '</div>';
 
-        echo '<div class="panel" style="margin-bottom:18px" data-hz-tab="'.e(ucfirst($periodType)).' Breakdown"><h3 style="margin-top:0">'.e(ucfirst($periodType)).' Performance Breakdown</h3><div style="overflow-x:auto"><table><tr><th>'.($periodType==='yearly'?'Month':($periodType==='weekly'?'Day':'Hour')).'</th><th>Submissions</th><th>Selected</th><th>Onboarded</th><th>Average Score</th></tr>';
+        ob_start();
+        echo '<div id="perfBreakdownPanel" class="panel" style="margin-bottom:18px" data-hz-tab-start="none" data-hz-tab="'.e(ucfirst($periodType)).' Breakdown"><h3 style="margin-top:0">'.e(ucfirst($periodType)).' Performance Breakdown</h3><div style="overflow-x:auto"><table><tr><th>'.($periodType==='yearly'?'Month':($periodType==='weekly'?'Day':'Hour')).'</th><th>Submissions</th><th>Selected</th><th>Onboarded</th><th>Average Score</th></tr>';
         foreach ($summaryRows as $row) {
             echo '<tr><td><strong>'.e((string)$row['period_label']).'</strong></td><td>'.(int)$row['submissions'].'</td><td>'.(int)$row['selected_cnt'].'</td><td>'.(int)$row['onboarded'].'</td><td>'.($row['average_score'] !== null ? e((string)$row['average_score']).'%' : '—').'</td></tr>';
         }
@@ -17866,8 +17945,10 @@ JS;
             echo '<tr><td colspan="5" class="muted">No assessment activity recorded for this '.e($periodType).' filter.</td></tr>';
         }
         echo '</table></div></div>';
+        echo hz_tab_lazy((string)ob_get_clean());
 
         if ($eventType === 'all' || $eventType === 'submissions') {
+            ob_start();
             echo '<div id="perfSubmissionsDetail" class="panel" style="margin-bottom:18px" data-hz-tab="Who Submitted" data-hz-tab-count="'.count($submittedDetailRows).'"><div class="kpi" style="margin-bottom:10px"><h3 style="margin:0">Candidate Submissions — Who Submitted</h3><span class="badge">'.count($submittedDetailRows).' submission(s)</span></div><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search candidate, job role or submitter...','cols'=>[['col'=>'Job Role','mode'=>'text'],['col'=>'Submitted By','mode'=>'text'],'Role','Upload Type','Screening']]).'><tr><th>Candidate</th><th>Job Role</th><th>Submitted By</th><th>Role</th><th>Upload Type</th><th>Match Score</th><th>Screening</th><th>Submitted At</th></tr>';
             foreach ($submittedDetailRows as $sr) {
                 echo '<tr><td><strong>'.e((string)($sr['candidate_name'] ?: 'Candidate')).'</strong>'.(!empty($sr['candidate_email']) ? '<br><span class="muted small">'.e((string)$sr['candidate_email']).'</span>' : '').'</td>';
@@ -17881,9 +17962,11 @@ JS;
             }
             if (!$submittedDetailRows) echo '<tr><td colspan="8" class="muted">No candidate submissions found for this period.</td></tr>';
             echo '</table></div></div>';
+            echo hz_tab_lazy((string)ob_get_clean());
         }
 
         if ($eventType === 'all' || $eventType === 'onboarded') {
+            ob_start();
             echo '<div id="perfOnboardedDetail" class="panel" style="margin-bottom:18px" data-hz-tab="Who Onboarded" data-hz-tab-count="'.count($onboardedDetailRows).'"><div class="kpi" style="margin-bottom:10px"><h3 style="margin:0">Selection &amp; Onboarding — Who Onboarded</h3><span class="badge">'.count($onboardedDetailRows).' record(s)</span></div><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search candidate, job role or team member...','cols'=>[['col'=>'Job Role','mode'=>'text'],['col'=>'Submitted By','mode'=>'text'],['col'=>'Selected By','mode'=>'text'],['col'=>'Onboarded By','mode'=>'text'],'Decision']]).'><tr><th>Candidate</th><th>Job Role</th><th>Submitted By</th><th>Selected By</th><th>Onboarded By</th><th>Score</th><th>Decision</th><th>Date</th></tr>';
             foreach ($onboardedDetailRows as $or) {
                 $pct = (float)$or['max_score'] > 0 ? round(((float)$or['total_score'] / (float)$or['max_score']) * 100, 1) : 0;
@@ -17901,9 +17984,12 @@ JS;
             }
             if (!$onboardedDetailRows) echo '<tr><td colspan="8" class="muted">No selection or onboarding records found for this period.</td></tr>';
             echo '</table></div></div>';
+            echo hz_tab_lazy((string)ob_get_clean());
         }
         echo '<script>function togglePerfInputs(){var p=document.getElementById("perfPeriodType").value;document.getElementById("perfYearWrap").style.display=(p==="yearly")?"block":"none";document.getElementById("perfWeekWrap").style.display=(p==="weekly")?"block":"none";document.getElementById("perfDayWrap").style.display=(p==="daily")?"block":"none";}</script>';
+        ob_start();
         $renderExecPendingSlaPanel($db, $activePerfRoles, 'perfUnsubmittedSlaPanel');
+        echo hz_tab_lazy((string)ob_get_clean());
         layout_end();
     }
 } elseif ($action === 'candidate-dashboard') {

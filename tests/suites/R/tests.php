@@ -2,7 +2,7 @@
 // Group R tests (fix8): php tests.php <BASE_URL> <DB_NAME>
 // Executive Suite pages show their tables in tabs (one table at a time); Recruiters Directory has role tabs.
 //   R-HTML  the table panels carry tab labels and the tab script is on the page
-//   R-TAB   in the browser: a tab bar, one table visible, each tab shows its table, the last tab is kept, #anchor opens its tab
+//   R-TAB   in the browser: a tab bar, each tab shows its table, how the page opens (see tabs_ok), #anchor opens its tab
 //   R-DIR   Recruiters Directory role tabs: counts, and pressing a tab filters the cards
 // Read-only on existing data, except the session's directory filter. Uses ../Q/browser.js (headless Edge, Node 22+).
 error_reporting(E_ALL);
@@ -53,15 +53,16 @@ function t(string $id, string $title, callable $fn): void {
     $results[] = $ok;
     echo ($ok ? 'PASS ' : 'FAIL ') . $id . ' ' . $title . ' | ' . preg_replace('/\s+/', ' ', (string)$actual) . "\n";
 }
-/** Each press shows exactly the pressed tab's table; the tab used last is still selected after a reload. */
-function tabs_ok(array $r, array $want): array {
+/** Each press shows exactly the pressed tab's table. Opening the page again (fix9): the Executive Dashboard shows its first
+ *  tab (Recent Team Submissions); Team Matrix and Performance show no table until a tab is pressed. */
+function tabs_ok(array $r, array $want, bool $startsEmpty = false): array {
     if (!empty($r['error'])) return [false, 'browser: ' . $r['error']];
     $labels = array_map(static fn($t) => preg_replace('/ \(\d+\)$/', '', $t), (array)($r['initial']['tabs'] ?? []));
-    $ok = $labels === $want && count($r['initial']['visible'] ?? []) === 1;
+    $ok = $labels === $want && count($r['initial']['visible'] ?? []) === ($startsEmpty ? 0 : 1);
     foreach ((array)($r['clicks'] ?? []) as $i => $c) $ok = $ok && ($c['visible'] ?? []) === [$want[$i]] && preg_replace('/ \(\d+\)$/', '', (string)$c['active']) === $want[$i];
-    $last = end($want);
-    $ok = $ok && preg_replace('/ \(\d+\)$/', '', (string)($r['afterReload']['active'] ?? '')) === $last && ($r['afterReload']['visible'] ?? []) === [$last];
-    return [$ok, 'tabs=[' . implode(' | ', (array)($r['initial']['tabs'] ?? [])) . '], visible at start=' . count($r['initial']['visible'] ?? []) . ', after reload=' . ($r['afterReload']['active'] ?? '')];
+    $again = $startsEmpty ? '' : $want[0];
+    $ok = $ok && preg_replace('/ \(\d+\)$/', '', (string)($r['afterReload']['active'] ?? '')) === $again && ($r['afterReload']['visible'] ?? []) === ($startsEmpty ? [] : [$again]);
+    return [$ok, 'tabs=[' . implode(' | ', (array)($r['initial']['tabs'] ?? [])) . '], visible at start=' . count($r['initial']['visible'] ?? []) . ', opened again=' . (($r['afterReload']['active'] ?? '') ?: '(no tab)')];
 }
 
 $S = ['admin' => 'r8adm' . bin2hex(random_bytes(5)), 'am' => 'r8am' . bin2hex(random_bytes(5)), 'hr' => 'r8hr' . bin2hex(random_bytes(5))];
@@ -90,8 +91,8 @@ t('R-HTML-roles', 'Account Manager and HR see the same tabs on the Executive Das
 
 /* ============================================================ in the browser */
 foreach ($PAGES as $path => $want) {
-    t('R-TAB' . $path, "$path in the browser: one table at a time, each tab shows its table, the last tab is kept", function () use ($S, $path, $want) {
-        return tabs_ok(browser('tabs', $S['admin'], $path), $want);
+    t('R-TAB' . $path, "$path in the browser: one table at a time, each tab shows its table; how the page opens", function () use ($S, $path, $want) {
+        return tabs_ok(browser('tabs', $S['admin'], $path), $want, $path !== '/admin-dashboard');
     });
 }
 t('R-TAB-anchor', 'A link to /yearly-performance#perfOnboardedDetail opens the Who Onboarded tab', function () use ($S) {
@@ -112,7 +113,7 @@ t('R-DIR-1', 'Recruiters Directory: role tabs All / Account Managers / HR / Recr
 });
 t('R-DIR-2', 'Pressing the HR tab shows only HR cards and marks the tab selected', function () use ($S) {
     $b = http('POST', '/', ['_action' => 'filter-directory', 'q' => '', 'role' => 'all', 'status' => 'all', 'role_tab' => 'hr'], $S['admin'])['body'];
-    $roles = preg_match_all('/<div class="dir-card">.*?<span class="badge">([^<]+)<\/span>/s', $b, $m) ? array_unique($m[1]) : [];
+    $roles = preg_match_all('/<div class="dir-card[^"]*">.*?<span class="badge">([^<]+)<\/span>/s', $b, $m) ? array_unique($m[1]) : [];
     $active = (bool)preg_match('/name="role_tab" value="hr" class="tab-btn btn-sm active" role="tab" aria-selected="true"/', $b);
     http('POST', '/', ['_action' => 'filter-directory', 'dir_cmd' => 'reset'], $S['admin']);
     return [array_values($roles) === ['HR'] || ($roles === [] && has($b, 'No team members match')) ? $active : false, 'card roles=[' . implode(', ', $roles) . '], HR tab selected=' . yn($active)];

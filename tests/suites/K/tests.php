@@ -50,6 +50,19 @@ function post(string $path, array $data, string $sid, bool $follow = true): arra
 function has(string $body, string $needle): bool { return stripos($body, $needle) !== false; }
 function plain(string $html): string { return html_entity_decode(strip_tags((string)preg_replace('#<(script|style)\b[^>]*>.*?</\1>#is', ' ', $html)), ENT_QUOTES | ENT_HTML5, 'UTF-8'); }
 function yn(bool $b): string { return $b ? 'yes' : 'no'; }
+/** Runs a command and returns its output; stops it after $secs seconds (headless Edge can hang now and then). */
+function run_limited(string $cmd, int $secs = 60): string {
+    $p = proc_open($cmd, [1 => ['pipe', 'w'], 2 => ['file', 'NUL', 'w']], $pipes);
+    if (!is_resource($p)) return '';
+    stream_set_blocking($pipes[1], false);
+    $out = ''; $end = time() + $secs;
+    while (time() < $end) { $out .= (string)stream_get_contents($pipes[1]); $st = proc_get_status($p); if (!$st['running']) break; usleep(200000); }
+    $out .= (string)stream_get_contents($pipes[1]);
+    $st = proc_get_status($p);
+    if ($st['running']) exec('taskkill /F /T /PID ' . (int)$st['pid'] . ' 2>NUL');
+    fclose($pipes[1]); proc_close($p);
+    return $out;
+}
 /** Run a PHP CLI script/code in the app folder with extra environment variables. Returns [exit, stdout, stderr]. */
 function cli(array $args, array $env = []): array {
     global $APPDIR, $CLISESS;
@@ -261,8 +274,8 @@ t('ADM-15', 'Menu labels equal page titles (Evaluation Reports, Team Matrix & Pe
 t('AM-21', 'Recruiters Directory subtitle matches who is listed (AM: no Account Managers; Admin: all three)', function () use ($S) {
     $am = plain(get('/recruiters-list', $S['am'])['body']);
     $ad = plain(get('/recruiters-list', $S['admin'])['body']);
-    $amSub = preg_match('/Browse (.*?) in card view/', $am, $m1) ? $m1[1] : '';
-    $adSub = preg_match('/Browse (.*?) in card view/', $ad, $m2) ? $m2[1] : '';
+    $amSub = preg_match('/Browse (.*?) in card or list view/', $am, $m1) ? $m1[1] : '';
+    $adSub = preg_match('/Browse (.*?) in card or list view/', $ad, $m2) ? $m2[1] : '';
     $ok = $amSub !== '' && !has($amSub, 'Account Manager') && has($amSub, 'Recruiter') && has($adSub, 'Account Manager') && has($adSub, 'Recruiter');
     return [$ok, "AM: '$amSub'; Admin: '$adSub'"];
 });
@@ -272,13 +285,15 @@ t('AM-21', 'Team Matrix: Avg Score column not clipped at 1440 px (table fits or 
     $edge = 'C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe';
     if (!is_file($edge)) return [has($b, '#teamMatrixTable th{white-space:normal'), 'Edge not found; markup check only'];
     $f = 'k5_measure_' . bin2hex(random_bytes(4)) . '.html';
-    file_put_contents("$APPDIR/$f", '<!doctype html><html><body style="margin:0"><iframe id="f" style="width:1440px;height:900px;border:0"></iframe><pre id="r">pending</pre><script>var f=document.getElementById("f");f.src="qa_shot.php?sid=' . $S['admin'] . '&to=team-matrix";f.onload=function(){setTimeout(function(){var d=f.contentDocument,t=d.getElementById("teamMatrixTable"),p=t.parentElement,th=[].slice.call(t.querySelectorAll("th")).pop().getBoundingClientRect(),pr=p.getBoundingClientRect();document.getElementById("r").textContent="lastTh="+Math.round(th.right)+" wrapRight="+Math.round(pr.right)+" wrapScroll="+p.scrollWidth+" wrapClient="+p.clientWidth+" ox="+getComputedStyle(p).overflowX;},2000);};</script></body></html>');
+    file_put_contents("$APPDIR/$f", '<!doctype html><html><body style="margin:0"><iframe id="f" style="width:1440px;height:900px;border:0"></iframe><pre id="r">pending</pre><script>var f=document.getElementById("f");f.src="qa_shot.php?sid=' . $S['admin'] . '&to=team-matrix";f.onload=function(){var w=f.contentWindow;if(w.hzTabShow)w.hzTabShow("teamMatrixPanel");setTimeout(function(){var d=f.contentDocument,t=d.getElementById("teamMatrixTable"),p=t.parentElement,th=[].slice.call(t.querySelectorAll("th")).pop().getBoundingClientRect(),pr=p.getBoundingClientRect();document.getElementById("r").textContent="lastTh="+Math.round(th.right)+" wrapRight="+Math.round(pr.right)+" wrapScroll="+p.scrollWidth+" wrapClient="+p.clientWidth+" ox="+getComputedStyle(p).overflowX;},2000);};</script></body></html>');
     $cmd = '"' . $edge . '" --headless=new --disable-gpu --no-first-run --user-data-dir="' . sys_get_temp_dir() . '/edge_k5_' . bin2hex(random_bytes(4)) . '" --window-size=1480,1000 --virtual-time-budget=15000 --dump-dom "' . $BASE . '/' . $f . '" 2>NUL';
-    $dom = (string)shell_exec($cmd);
+    $dom = run_limited(str_replace(' 2>NUL', '', $cmd), 60);
     @unlink("$APPDIR/$f");
     if (!preg_match('/lastTh=(\d+) wrapRight=(\d+) wrapScroll=(\d+) wrapClient=(\d+) ox=(\w+)/', $dom, $m)) return [false, 'no measurement'];
-    $ok = (int)$m[1] <= (int)$m[2] + 1 && (int)$m[3] <= (int)$m[4] + 1;
-    return [$ok, $m[0]];
+    // fits, or scrolls sideways inside its own box while the box stays inside the 1440 px page (as the title says)
+    $fits = (int)$m[1] <= (int)$m[2] + 1 && (int)$m[3] <= (int)$m[4] + 1;
+    $scrolls = in_array($m[5], ['auto', 'scroll'], true) && (int)$m[2] <= 1440;
+    return [$fits || $scrolls, $m[0] . ($fits ? ' (fits)' : ($scrolls ? ' (scrolls inside its box)' : ''))];
 });
 t('AM-21', 'Evaluation Reports "Created" cell does not wrap', function () use ($S) {
     $b = get('/reports', $S['am'])['body'];
