@@ -122,8 +122,10 @@ t('Q-PIC-1', 'Profile page: picture input carries the 5 MB limit and the hint sa
 t('Q-PIC-2', 'In the browser: no "40 MB" note on the picture, and a 6 MB picture is refused with "maximum 5 MB"', function () use ($S) {
     $r = browser('profile-size', $S['br']);
     $notes = implode(' | ', (array)($r['notes'] ?? []));
-    $ok = empty($r['error']) && !str_contains($notes, '40 MB') && str_contains((string)($r['message'] ?? ''), 'maximum 5 MB') && !empty($r['fileCleared']);
-    return [$ok, ($r['error'] ?? '') . " notes=[$notes], message=\"" . ($r['message'] ?? '') . '", cleared=' . yn(!empty($r['fileCleared']))];
+    // fix9: the message shows in the app's window (OK only), not the browser's alert
+    $ok = empty($r['error']) && !str_contains($notes, '40 MB') && str_contains((string)($r['message'] ?? ''), 'maximum 5 MB') && !empty($r['fileCleared'])
+        && ($r['window']['ok'] ?? '') === 'OK' && empty($r['window']['cancelShown']) && (int)($r['nativeDialogs'] ?? 1) === 0;
+    return [$ok, ($r['error'] ?? '') . " notes=[$notes], message=\"" . ($r['message'] ?? '') . '", app window=' . yn(!empty($r['window'])) . ', browser dialogs=' . ($r['nativeDialogs'] ?? '?') . ', cleared=' . yn(!empty($r['fileCleared']))];
 });
 t('Q-PIC-3', 'Server refuses a 6 MB picture with the 5 MB message', function () use ($S, $tagl) {
     $f = sys_get_temp_dir() . "/$tagl-big.png";

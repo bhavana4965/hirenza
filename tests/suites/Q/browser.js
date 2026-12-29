@@ -77,18 +77,44 @@ const timer = setTimeout(() => { out.error = 'timeout'; console.log(JSON.stringi
     // reload: the last tab used is kept for this page
     await go(arg1.split('#')[0]);
     out.afterReload = await state();
+  } else if (scenario === 'steps') {
+    // steps <path> <json|@file> : opens <path>, then runs each step in order and records its value in out.values.
+    //   {js:"expr"} evaluates; {js, load:true} also waits for the page load it starts; {go:"/path"} opens another page;
+    //   {wait:ms} pauses. out.nativeDialogs counts browser alert/confirm boxes seen.
+    await go(arg1);
+    out.values = [];
+    const stepsJson = (arg2 || '[]').startsWith('@') ? fs.readFileSync(arg2.slice(1), 'utf8') : (arg2 || '[]'); // @file: Windows shells mangle quotes
+    for (const st of JSON.parse(stepsJson)) {
+      if (st.go) { await go(st.go); out.values.push(null); continue; }
+      if (st.wait) { await sleep(st.wait); out.values.push(null); continue; }
+      if (st.viewport) { await send('Emulation.setDeviceMetricsOverride', { width: st.viewport[0], height: st.viewport[1], deviceScaleFactor: 1, mobile: false }); await sleep(400); out.values.push(null); continue; }
+      if (st.shot) { // {shot:"file.png"}: 1400x1000 screenshot with table text, names and emails hidden
+        await send('Emulation.setDeviceMetricsOverride', { width: 1400, height: 1000, deviceScaleFactor: 1, mobile: false }); await sleep(300);
+        await ev(`document.head.insertAdjacentHTML("beforeend","<style>td,td *,.dir-card strong,.dir-card .muted,.profile-name,.sb-user,.user-chip{color:transparent!important}</style>")`); await sleep(200);
+        const s = await send('Page.captureScreenshot', { format: 'png' }); fs.writeFileSync(st.shot, Buffer.from(s.result.data, 'base64')); out.values.push(st.shot); continue;
+      }
+      const before = events.length;
+      const v = await ev(st.js);
+      if (st.load) { await loaded(before); await sleep(300); } else await sleep(150);
+      out.values.push(v === undefined ? null : v);
+    }
+    out.nativeDialogs = events.filter(e => e.method === 'Page.javascriptDialogOpening').length;
   } else if (scenario === 'profile-size') {
     await go('/profile');
     out.notes = await ev(`[].map.call(document.querySelectorAll(".hz-max-size-note"),function(n){return n.textContent;})`);
     out.hint = await ev(`(document.getElementById("profileImageHint")||{}).textContent||""`);
     const big = path.join(prof, 'big-picture.png'); fs.writeFileSync(big, Buffer.alloc(6 * 1024 * 1024, 1));
     const doc = await send('DOM.getDocument'); const node = await send('DOM.querySelector', { nodeId: doc.result.root.nodeId, selector: '#profileImageInput' });
-    const setting = send('DOM.setFileInputFiles', { nodeId: node.result.nodeId, files: [big] }); // answers only after the alert is closed
-    // setting the files fires the change event; the size check then shows an alert, so nothing may wait on the page here
-    for (let i = 0; i < 30 && !events.some(e => e.method === 'Page.javascriptDialogOpening'); i++) await sleep(100);
+    const setting = send('DOM.setFileInputFiles', { nodeId: node.result.nodeId, files: [big] }); // a browser alert would block this answer
+    // setting the files fires the change event; the size check shows its message in the app's window (hzAlert)
+    let shown = null;
+    for (let i = 0; i < 30 && !shown && !events.some(e => e.method === 'Page.javascriptDialogOpening'); i++) { await sleep(100); const st = await Promise.race([modalState(), sleep(300).then(() => null)]); if (st && st.open) shown = st; }
     const dlg = events.find(e => e.method === 'Page.javascriptDialogOpening');
-    out.message = dlg ? dlg.params.message : null;
+    out.nativeDialogs = events.filter(e => e.method === 'Page.javascriptDialogOpening').length;
     if (dlg) await send('Page.handleJavaScriptDialog', { accept: true });
+    out.message = shown ? shown.msg : (dlg ? dlg.params.message : null);
+    out.window = shown ? { ok: shown.ok, cancelShown: await ev('document.getElementById("hzConfirmCancel").style.display!=="none"'), title: await ev('document.getElementById("hzConfirmTitle").textContent') } : null;
+    if (shown) await ev('document.getElementById("hzConfirmOk").click()');
     await setting;
     await sleep(200);
     out.fileCleared = await ev('document.getElementById("profileImageInput").files.length===0');

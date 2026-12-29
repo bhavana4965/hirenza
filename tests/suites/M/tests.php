@@ -115,17 +115,21 @@ $screen = static function (int $res, string $decision, array $checks, string $no
 $R9a = mkResume($JOB, "$TAG Screen A", 80);
 $R9b = mkResume($JOB, "$TAG Screen B", 80);
 $R9c = mkResume($JOB, "$TAG Screen C", 80);
-t('REC-09a', 'Shortlist with no checks and no note is refused (server-side) with a clear message', function () use ($recMatch, $S, $screen, $R9a) {
+// fix9 (29 Dec 2026): screening notes are optional, so a shortlist needs no note and no particular ticks.
+$unscreen = static function (int $res): void { global $db; $db->prepare("UPDATE candidate_resumes SET screening_status='Pending', screening_notes=NULL, screening_checks=NULL WHERE id=?")->execute([$res]); };
+t('REC-09a', 'Shortlist with no checks and no note is accepted (notes are optional)', function () use ($recMatch, $S, $screen, $R9a, $unscreen) {
     $recMatch($S['rec']);
     $f = $screen($R9a, 'shortlisted', [], '');
     $st = q('SELECT screening_status FROM candidate_resumes WHERE id=?', [$R9a]);
-    return [$st === 'Pending' && stripos($f, 'notice period') !== false && stripos($f, '10 characters') !== false, "status=$st; flash=$f"];
+    $unscreen($R9a);
+    return [$st === 'Resume Shortlisted' && stripos($f, '10 characters') === false, "status=$st; flash=$f"];
 });
-t('REC-09b', 'Only one key check and a too-short note: still refused', function () use ($recMatch, $S, $screen, $R9a) {
+t('REC-09b', 'One key check and a short note: accepted', function () use ($recMatch, $S, $screen, $R9a, $unscreen) {
     $recMatch($S['rec']);
     $f = $screen($R9a, 'shortlisted', ['interested', 'other_offers'], 'ok call');
     $st = q('SELECT screening_status FROM candidate_resumes WHERE id=?', [$R9a]);
-    return [$st === 'Pending' && stripos($f, 'shortlist') !== false, "status=$st; flash=$f"];
+    $unscreen($R9a);
+    return [$st === 'Resume Shortlisted', "status=$st; flash=$f"];
 });
 t('REC-09c', 'Both key checks (interest + notice period) without a note: shortlisted', function () use ($recMatch, $S, $screen, $R9a) {
     $recMatch($S['rec']);
@@ -151,7 +155,7 @@ t('REC-09f', 'Checklist shows the Yes/No question wording; old saved label is sh
     $b = get('/match', $S['rec'])['body'];
     $new = substr_count($b, 'Does the candidate hold other offers?');
     $old = substr_count($b, '>Candidate holding any other offers<');
-    $hint = stripos($b, 'at least 10 characters') !== false;
+    $hint = stripos($b, 'Notes are optional') !== false && stripos($b, 'at least 10 characters') === false; // fix9
     return [$new >= 1 && $old === 0 && $hint && !php_err($b), "new wording x$new; old label in checklist x$old; rule hint " . ($hint ? 'shown' : 'missing')];
 });
 t('REC-09g', 'Existing saved checklist (old label in notes, no keys) still maps to the ticked item', function () use ($recMatch, $S, $R9leg) {
