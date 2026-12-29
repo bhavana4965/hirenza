@@ -2573,6 +2573,7 @@ function hz_admin_icon_btn(string $icon, string $label, bool $danger = false, ?b
 /** Shared layout rules of the Administration pages (User Management, Clients, Audit Log, Master lists). */
 function hz_admin_page_css(): string {
     return '<style>'
+        . '.hz-adm{display:flex;flex-direction:column;gap:22px;min-width:0}'
         . '.hz-adm .hz-adm-form{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end}'
         . '.hz-adm .hz-adm-form>label{flex:1 1 160px;margin:0!important}'
         . '.hz-adm .hz-adm-form input:not([type=checkbox]),.hz-adm .hz-adm-form select{margin:4px 0 0!important;height:40px;min-height:40px}'
@@ -13101,8 +13102,8 @@ function layout_start(string $title, string $action): void {
             echo '<div class="sb-g">Administration</div>';
             echo render_am_v3_nav_link('user-management', 'User Management', $action, 'users');
             echo render_am_v3_nav_link('client-master', 'Clients', $action, 'opportunity');
-            echo render_am_v3_nav_link('audit-log', 'Audit Log', $action, 'checklist');
             echo render_am_v3_nav_link('master-lists', 'Master lists', $action, 'dimensions');
+            echo render_am_v3_nav_link('audit-log', 'Audit Log', $action, 'checklist');
         } elseif ($role === 'account_manager') {
             echo '<div class="sb-g">Executive Suite</div>';
             echo render_am_v3_nav_link('admin-dashboard', 'Executive Dashboard', $action, 'dashboard');

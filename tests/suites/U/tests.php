@@ -1,7 +1,7 @@
 <?php
 // Group U tests (fix11): php tests.php <BASE_URL> <DB_NAME>
 //   U-NAV   Admin sidebar: Job Setup & Oversight has Dashboard, Role Templates, Onboarding Feedback and Notifications;
-//           Administration keeps User Management, Clients, Audit Log, Master lists
+//           Administration keeps User Management, Clients, Master lists, Audit Log
 //   U-ACC   Admin opens the job Dashboard, Role Templates and Onboarding Feedback (every organisation); Recruiters still cannot
 //   U-TPL   Admin sees and can delete any organisation's custom template; an Account Manager still only their own
 //   U-ICON  Administration pages use icon buttons (with tooltips) for row actions; forms and buttons line up
@@ -95,7 +95,7 @@ t('U-NAV-1', 'Admin sidebar: Job Setup & Oversight and Administration hold the a
     $g = nav_groups(get('/admin-dashboard', $sidA)['body']);
     $job = $g['Job Setup & Oversight'] ?? []; $adm = $g['Administration'] ?? [];
     $ok = $job === ['Dashboard', 'Role Templates', 'Opportunities', 'Evaluation Reports', 'Onboarding Feedback', 'Closed Candidates', 'Notifications']
-        && $adm === ['User Management', 'Clients', 'Audit Log', 'Master lists'];
+        && $adm === ['User Management', 'Clients', 'Master lists', 'Audit Log'];
     return [$ok, 'Job Setup & Oversight=[' . implode(', ', $job) . ']; Administration=[' . implode(', ', $adm) . ']'];
 });
 t('U-NAV-2', 'Account Manager sidebar is unchanged', function () use ($sidM) {
@@ -197,13 +197,13 @@ t('U-ICON-2', 'Administration forms: fields and buttons share one baseline; row 
 });
 
 t('U-ICON-3', 'Administration inputs and dropdowns use the design style (also inside tables); sections are spaced apart', function () use ($sidA) {
-    $m = '(function(){var bad=[];[].forEach.call(document.querySelectorAll(".hz-adm input:not([type=hidden]):not([type=checkbox]),.hz-adm select"),function(e){if(!e.offsetParent)return;var c=getComputedStyle(e);if(parseFloat(c.borderRadius)<8||parseFloat(c.borderTopWidth)>1||(e.tagName==="SELECT"&&c.backgroundImage.indexOf("svg")<0))bad.push((e.name||e.id||e.tagName)+" r="+c.borderRadius+" b="+c.borderTopWidth);});var ps=[].slice.call(document.querySelectorAll(".hz-adm .sec3 > *")).filter(function(e){return e.offsetParent&&e.getBoundingClientRect().height>0;});var minGap=999;for(var i=1;i<ps.length;i++){var g=Math.round(ps[i].getBoundingClientRect().top-ps[i-1].getBoundingClientRect().bottom);if(g<minGap)minGap=g;}return {bad:bad.slice(0,4),n:bad.length,minGap:minGap};})()';
+    $m = '(function(){var bad=[];[].forEach.call(document.querySelectorAll(".hz-adm input:not([type=hidden]):not([type=checkbox]),.hz-adm select"),function(e){if(!e.offsetParent)return;var c=getComputedStyle(e);if(parseFloat(c.borderRadius)<8||parseFloat(c.borderTopWidth)>1||(e.tagName==="SELECT"&&c.backgroundImage.indexOf("svg")<0))bad.push((e.name||e.id||e.tagName)+" r="+c.borderRadius+" b="+c.borderTopWidth);});var ps=[].slice.call(document.querySelectorAll(".hz-adm .sec3 > *")).filter(function(e){return e.offsetParent&&e.getBoundingClientRect().height>0;});var minGap=999;for(var i=1;i<ps.length;i++){var g=Math.round(ps[i].getBoundingClientRect().top-ps[i-1].getBoundingClientRect().bottom);if(g<minGap)minGap=g;}var ss=[].slice.call(document.querySelectorAll(".hz-adm > .sec3")),secGap=999;for(var j=1;j<ss.length;j++){var h=Math.round(ss[j].getBoundingClientRect().top-ss[j-1].getBoundingClientRect().bottom);if(h<secGap)secGap=h;}return {bad:bad.slice(0,4),n:bad.length,minGap:minGap,secGap:ss.length>1?secGap:22};})()';
     $ok = true; $out = [];
     foreach (['/user-management', '/client-master', '/master-lists', '/audit-log'] as $p) {
         $v = steps($sidA, $p, [['viewport' => [1400, 1000]], ['js' => $m]])['values'][1];
-        $good = $v['n'] === 0 && $v['minGap'] >= 8;
+        $good = $v['n'] === 0 && $v['minGap'] >= 8 && $v['secGap'] >= 20;
         $ok = $ok && $good;
-        $out[] = basename($p) . ': off-design fields=' . $v['n'] . ($v['n'] ? ' (' . implode(', ', $v['bad']) . ')' : '') . ', smallest gap between blocks=' . $v['minGap'] . 'px';
+        $out[] = basename($p) . ': off-design fields=' . $v['n'] . ($v['n'] ? ' (' . implode(', ', $v['bad']) . ')' : '') . ', smallest gap between blocks=' . $v['minGap'] . 'px, between sections=' . $v['secGap'] . 'px';
     }
     return [$ok, implode('; ', $out)];
 });
