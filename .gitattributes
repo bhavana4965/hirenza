@@ -3,3 +3,5 @@
 *.xlsx binary
 *.png binary
 *.jpg binary
+*.pptx binary
+*.zip binary

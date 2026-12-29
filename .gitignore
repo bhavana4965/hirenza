@@ -47,3 +47,4 @@ backend/scratch/test_account_creation_email_restrictions.py
 # Test run output
 tests/results/
 tests/suites/O/files/
+docs/Handover/*.zip
