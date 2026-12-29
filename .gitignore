@@ -43,3 +43,8 @@ error_log
 docs/DB Docs/talentassessmentdb*.sql
 # Scratch test that hard-codes real personal email addresses
 backend/scratch/test_account_creation_email_restrictions.py
+
+# Test run output
+tests/results/
+tests/suites/O/files/
+docs/Handover/*.zip

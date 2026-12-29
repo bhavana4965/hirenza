@@ -1,0 +1,28 @@
+HIRENZA HANDOVER PACK (December 2026)
+=====================================
+
+All content uses made-up example data. No real people, candidates or clients appear.
+
+1. User Manual\Hirenza_User_Manual.html
+   Double-click to open in any web browser (Edge, Chrome, Firefox). It works offline: everything,
+   including the screenshots, is inside this one file.
+   - Choose your role at the top (Admin, Account Manager, Recruiter, HR, Candidate).
+   - Use the side menu or the search box to find a screen or a word.
+   - To print or save as PDF: press Ctrl+P. The print layout hides the menu.
+
+2. BRD\Hirenza_BRD.pdf  (Business Requirements Document)
+   Open with any PDF reader. BRD\Hirenza_BRD.docx is the editable Word version.
+   For approvers and the project team: scope, process flows per role, numbered requirements with
+   priority and status, business rules, acceptance tests, risks and the decisions needed (DEC-01..15).
+   Screen pictures are in the User Manual, not in the BRD.
+
+3. Demo\Hirenza_Workflow_Demo.pptx
+   Open with PowerPoint (or upload to Google Slides / view in PowerPoint Online).
+   The demo script is in the speaker notes (View > Notes). A PDF copy is next to it if present.
+
+4. Deployment\Hirenza_Deployment_Guide_GoDaddy.md
+   Step-by-step setup of a QA instance and production on GoDaddy cPanel hosting.
+   Open with any text editor, VS Code, or view it on GitHub (it is formatted Markdown).
+
+Questions or corrections: send them to the project team with the ID shown in the document
+(for example SCR-ADM-03 in the manual, FR-AM-012 or DEC-04 in the BRD).
