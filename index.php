@@ -3888,9 +3888,18 @@ function staff_organization_names(PDO $db): array {
     return array_values($names);
 }
 
+/** FIX20 (A2): '' when an organization name is acceptable (empty means "use the default"), else the message. */
+function organization_name_error(string $org): string {
+    if ($org === '') return '';
+    $len = function_exists('mb_strlen') ? mb_strlen($org, 'UTF-8') : strlen($org);
+    if ($len < 2 || $len > 150) return 'Enter the organization name (2-150 characters).';
+    if (!preg_match("/^[\\p{L}\\p{N}][\\p{L}\\p{N} .,&'()\\/-]*$/u", $org)) return "The organization name can contain letters, numbers, spaces and . , & ' ( ) / - and must start with a letter or number.";
+    return '';
+}
+
 /** ADM-12: an organisation typed on a user form, in the existing spelling when it matches one ignoring case and surrounding spaces. */
 function canonical_organization_name(PDO $db, string $org): string {
-    $org = trim($org);
+    $org = trim((string)preg_replace('/\s+/u', ' ', $org)); // FIX20 (A2): repeated spaces count as one
     if ($org === '') return '';
     $low = static fn(string $s): string => function_exists('mb_strtolower') ? mb_strtolower($s, 'UTF-8') : strtolower($s);
     foreach (staff_organization_names($db) as $known) {
@@ -4196,6 +4205,24 @@ function ensure_client_fk_schema(PDO $db): void {
     }
 }
 
+function ensure_p1_cleanup_schema(PDO $db): void {
+    // FIX20 (2026_12_p1_cleanup_v1): remove the inactive leftover "P1" job priority when no job uses it.
+    try {
+        $done = $db->prepare('SELECT 1 FROM schema_migrations WHERE version=?');
+        $done->execute(['2026_12_p1_cleanup_v1']);
+        if ($done->fetchColumn()) return;
+        $used = (int)$db->query("SELECT COUNT(*) FROM jd_uploads WHERE priority='P1'")->fetchColumn();
+        if ($used === 0) {
+            $db->exec("DELETE FROM jd_parameters_data WHERE category='priority' AND value='P1' AND is_active=0");
+        } else {
+            error_log("Hirenza p1_cleanup: {$used} job(s) use priority P1; the value was kept");
+        }
+        $db->prepare('INSERT IGNORE INTO schema_migrations (version) VALUES (?)')->execute(['2026_12_p1_cleanup_v1']);
+    } catch (Throwable $e) {
+        error_log('Hirenza p1_cleanup migration failed: ' . $e->getMessage());
+    }
+}
+
 /** FIX19 (A1): clients.id for a client name (case-insensitive), or null. */
 function client_id_for_name(string $name): ?int {
     $name = trim($name);
@@ -4242,7 +4269,17 @@ function login_record_failure(PDO $db, ?array $user, string $email): bool {
             $st->execute([$uid]);
             if ((int)$st->fetchColumn() < LOGIN_MAX_FAILURES) return false;
             $db->prepare('UPDATE users SET failed_login_count=0, locked_until = NOW() + INTERVAL ' . (int)LOGIN_LOCK_MINUTES . ' MINUTE WHERE id=?')->execute([$uid]);
-            record_audit('login_locked', 'user', $uid, ['failed_attempts' => LOGIN_MAX_FAILURES, 'minutes' => LOGIN_LOCK_MINUTES]);
+            // FIX20: one email to the account holder each time the account is locked (not for every refused attempt).
+            $lockMailErr = null;
+            $lockMailed = false;
+            try {
+                $lockMailed = send_workflow_notification_email((string)($user['email'] ?? ''), trim((string)($user['full_name'] ?? '')) ?: 'Hirenza user', 'Your Hirenza account is locked for ' . (int)LOGIN_LOCK_MINUTES . ' minutes', 'Account locked',
+                    'Someone (possibly you) entered a wrong password ' . (int)LOGIN_MAX_FAILURES . ' times in a row, so sign-in to your Hirenza account is locked for ' . (int)LOGIN_LOCK_MINUTES . ' minutes. If this was not you, reset your password with Forgot password or ask an Admin. You do not need to do anything if it was you; you can sign in again after the lock ends.',
+                    ['Failed attempts' => (string)LOGIN_MAX_FAILURES, 'Locked for' => (int)LOGIN_LOCK_MINUTES . ' minutes'], 'Reset password', application_base_url() . '/forgot', '#7659D9', $lockMailErr);
+            } catch (Throwable $mailE) {
+                error_log('Hirenza lockout email: ' . $mailE->getMessage());
+            }
+            record_audit('login_locked', 'user', $uid, ['failed_attempts' => LOGIN_MAX_FAILURES, 'minutes' => LOGIN_LOCK_MINUTES, 'email' => $lockMailed ? 'sent' : 'not sent']);
             return true;
         }
         $h = hash('sha256', $email);
@@ -5430,13 +5467,22 @@ function interview_removable_level(array $levels, array $report, ?string &$why =
 }
 
 /** Per-client "email candidates about interviews" switch (BA-Q10). Unknown clients: Yes. */
-function client_notifies_candidates(?string $client): bool {
+function client_notifies_candidates(?string $client, ?int $clientId = null): bool {
+    // FIX20 (A1): by jd_uploads.client_id when known, else by name.
     $name = clean_client_name((string)$client);
-    if ($name === '') return true;
+    if ($name === '' && !$clientId) return true;
     try {
-        $st = db()->prepare('SELECT notify_candidates FROM clients WHERE name=? LIMIT 1');
-        $st->execute([$name]);
-        $v = $st->fetchColumn();
+        $v = false;
+        if ($clientId) {
+            $st = db()->prepare('SELECT notify_candidates FROM clients WHERE id=? LIMIT 1');
+            $st->execute([$clientId]);
+            $v = $st->fetchColumn();
+        }
+        if ($v === false && $name !== '') {
+            $st = db()->prepare('SELECT notify_candidates FROM clients WHERE name=? LIMIT 1');
+            $st->execute([$name]);
+            $v = $st->fetchColumn();
+        }
         return $v === false ? true : (int)$v === 1;
     } catch (Throwable $ignored) {
         return true;
@@ -5449,7 +5495,7 @@ function client_notifies_candidates(?string $client): bool {
  * Returns 'sent', 'failed', 'off' (client switch is No) or 'no-email'.
  */
 function notify_candidate_interview(PDO $db, int $reportId, string $level, string $status, string $date, string $time, string $mode, string $details): string {
-    $st = $db->prepare("SELECT r.candidate_name, j.role_or_topic, j.client_name,
+    $st = $db->prepare("SELECT r.candidate_name, j.role_or_topic, j.client_name, j.client_id,
             COALESCE(NULLIF(MAX(cr.candidate_email),''), NULLIF(MAX(i.candidate_email),''), MAX(cu.email)) AS cand_email,
             COALESCE(r.selected_by_user_id, MAX(i.invited_by_user_id), MAX(cr.uploaded_by_user_id)) AS recruiter_id
         FROM candidate_evaluation_reports r
@@ -5462,7 +5508,7 @@ function notify_candidate_interview(PDO $db, int $reportId, string $level, strin
     $st->execute([$reportId]);
     $row = $st->fetch();
     if (!$row) return 'no-email';
-    if (!client_notifies_candidates((string)$row['client_name'])) {
+    if (!client_notifies_candidates((string)$row['client_name'], isset($row['client_id']) ? (int)$row['client_id'] : null)) {
         record_audit('candidate_interview_email', 'evaluation_report', $reportId, ['level' => $level, 'status' => $status, 'result' => 'not sent: client switch is off']);
         return 'off';
     }
@@ -5848,6 +5894,7 @@ function ensure_jd_assignment_schema(PDO $db): void {
     ensure_json_check_schema($db);
     ensure_login_lockout_schema($db);
     ensure_client_fk_schema($db);
+    ensure_p1_cleanup_schema($db);
 }
 
 /* ---------- Client interview workflow (L1 / L2 / L3) ---------- */
@@ -5902,23 +5949,56 @@ function offer_outcome_options(): array {
 
 /** A level is cleared when its status is a "Selected…" status (L1: "Selected / Proceed to Next Level"). */
 function interview_level_passed(?string $status): bool {
-    return str_starts_with(strtolower(trim((string)$status)), 'selected');
+    $s = strtolower(trim((string)$status));
+    return str_starts_with($s, 'selected') || $s === 'waived'; // FIX20 (W2): a level an Admin waived counts as cleared
+}
+
+/** FIX20 (W2): an Admin marked the level as not applicable (reason kept in the Audit Log). */
+function interview_is_waived(?string $status): bool {
+    return strcasecmp(trim((string)$status), 'Waived') === 0;
+}
+
+/**
+ * FIX20 (W2): the one level an Admin may waive (the highest level added, once it has a result), or '' with the
+ * reason in $why. Same conditions as removing a level: candidate open, not onboarded, no offer recorded.
+ */
+function interview_waivable_level(array $levels, array $report, ?string &$why = null): string {
+    $why = '';
+    $dec = strtolower(trim((string)($report['onboarding_decision'] ?? '')));
+    if (!empty($report['is_onboarded']) || $dec === 'onboarded') { $why = 'The candidate is already onboarded.'; return ''; }
+    if (in_array($dec, ['rejected', 'offer_declined'], true)) { $why = 'The candidate is closed. Reopen the candidate first.'; return ''; }
+    if (trim((string)($report['offer_status'] ?? '')) !== '') { $why = 'An offer outcome is recorded. Levels can no longer be waived.'; return ''; }
+    $top = '';
+    foreach (interview_levels() as $lv) {
+        if (trim((string)($levels[$lv]['status'] ?? '')) !== '') { $top = $lv; }
+    }
+    if ($top === '') { $why = 'No interview level has been added.'; return ''; }
+    $st = (string)$levels[$top]['status'];
+    if (interview_is_waived($st)) { $why = "{$top} is already waived."; return ''; }
+    if (in_array($st, interview_removable_statuses(), true)) { $why = "{$top} has no result yet ({$st}). Use Remove {$top} instead."; return ''; }
+    return $top;
 }
 
 /** Per-client "client interviews required" flag (clients.interviews_required). Unknown clients default to Yes. */
-function client_requires_interviews(?string $client): bool {
+function client_requires_interviews(?string $client, ?int $clientId = null): bool {
+    // FIX20 (A1): read the client record by jd_uploads.client_id when the job has one; the name is the fallback.
     static $cache = [];
     $name = clean_client_name((string)$client);
-    if ($name === '') {
+    if ($name === '' && !$clientId) {
         return false;
     }
-    $key = strtolower($name);
+    $key = $clientId ? '#' . $clientId : strtolower($name);
     if (!array_key_exists($key, $cache)) {
         $flag = null;
         try {
-            $st = db()->prepare('SELECT interviews_required FROM clients WHERE name=? LIMIT 1');
-            $st->execute([$name]);
+            $st = $clientId ? db()->prepare('SELECT interviews_required FROM clients WHERE id=? LIMIT 1') : db()->prepare('SELECT interviews_required FROM clients WHERE name=? LIMIT 1');
+            $st->execute([$clientId ?: $name]);
             $v = $st->fetchColumn();
+            if ($v === false && $clientId && $name !== '') {
+                $st = db()->prepare('SELECT interviews_required FROM clients WHERE name=? LIMIT 1');
+                $st->execute([$name]);
+                $v = $st->fetchColumn();
+            }
             $flag = $v === false ? null : ((int)$v === 1);
         } catch (Throwable $ignored) {
         }
@@ -5964,6 +6044,7 @@ function interview_onboard_block_reason(array $levels, ?string $offer): string {
         return 'L2 interview must be Selected before onboarding.';
     }
     $l3 = trim((string)($levels['L3']['status'] ?? ''));
+    if (interview_is_waived($l3)) $l3 = ''; // FIX20 (W2): a waived L3 is treated as no L3
     $off = trim((string)$offer);
     if ($l3 === '') {
         return strcasecmp($off, 'Offer Declined') === 0 ? 'The offer was declined.' : '';
@@ -5988,6 +6069,7 @@ function hz_reopen_next_step(array $levels, ?string $offer): string {
     }
     if ($msg === '') {
         $l3 = trim((string)($levels['L3']['status'] ?? ''));
+        if (interview_is_waived($l3)) $l3 = ''; // FIX20 (W2)
         if ($l3 !== '' && !interview_level_passed($l3)) {
             $msg = strcasecmp($l3, 'Cancelled') === 0 ? 'Resume at L3: schedule the L3 interview.' : "Resume at L3: record the L3 result (now {$l3}).";
         } elseif ($l3 !== '' && strcasecmp(trim((string)$offer), 'Offer Accepted') !== 0) {
@@ -6055,7 +6137,7 @@ function notify_report_team(PDO $db, int $reportId, string $type, string $title,
         }
     }
     // ADM-05: Admins get their own copy of these candidate events (one per event).
-    if (in_array($type, ['offer_declined', 'candidate_reopened', 'interview_level_removed'], true)) {
+    if (in_array($type, ['offer_declined', 'candidate_reopened', 'interview_level_removed', 'interview_level_waived'], true)) {
         notify_admins_for_report($db, $reportId, $type, $title, $message);
     }
     return count($seenUser);
@@ -6068,6 +6150,7 @@ function interview_status_tone(string $status): string {
         str_starts_with($s, 'selected'), $s === 'offer accepted' => 'background:#ecfdf5;color:#065f46;border-color:#a7f3d0',
         $s === 'rejected', $s === 'offer declined', $s === 'cancelled' => 'background:#fee4e2;color:#b91c1c;border-color:#fecaca',
         $s === 'on hold' => 'background:#fef3c7;color:#92400e;border-color:#fde68a',
+        $s === 'waived' => 'background:#f3f0ff;color:#5b21b6;border-color:#ddd6fe',
         default => 'background:#eaf2ff;color:#1d4ed8;border-color:#bfdbfe',
     };
 }
@@ -6138,7 +6221,8 @@ function render_interview_modal(array $ivData): void {
   var D = window.hzInterviewData || {rows:{},opts:{},offer:[]};
   var LV = ['L1','L2','L3'];
   function $(id){ return document.getElementById(id); }
-  function passed(s){ return String(s||'').trim().toLowerCase().indexOf('selected') === 0; }
+  function waived(s){ return String(s||'').trim().toLowerCase() === 'waived'; }
+  function passed(s){ return String(s||'').trim().toLowerCase().indexOf('selected') === 0 || waived(s); }
   function fill(sel, list, val){
     sel.innerHTML = '';
     var o0 = document.createElement('option'); o0.value = ''; o0.textContent = '— Select status —'; sel.appendChild(o0);
@@ -6149,29 +6233,30 @@ function render_interview_modal(array $ivData): void {
   function tone(s){
     s = String(s||'').trim().toLowerCase();
     if (!s) return '';
-    if (s.indexOf('selected') === 0 || s === 'offer accepted') return 'done';
+    if (s.indexOf('selected') === 0 || s === 'offer accepted' || s === 'waived') return 'done';
     if (s === 'rejected' || s === 'cancelled' || s === 'offer declined') return 'bad';
     if (s === 'on hold') return 'wait';
     return 'cur';
   }
-  function short(s){ return passed(s) ? 'Selected' : (s || 'Pending'); }
+  function short(s){ return waived(s) ? 'Waived' : (passed(s) ? 'Selected' : (s || 'Pending')); }
   window.ivRefresh = function(){
-    var prevOk = true;
+    var prevOk = true, eff = {};
     LV.forEach(function(lv){
-      var fs = $('ivLevel' + lv), lock = $('iv' + lv + 'Lock');
-      fs.disabled = !prevOk;
+      var fs = $('ivLevel' + lv), lock = $('iv' + lv + 'Lock'), w = fs.getAttribute('data-waived') === '1';
+      fs.disabled = !prevOk || w; // FIX20 (W2): a waived level is read-only here
       if (lock) lock.style.display = prevOk ? 'none' : '';
-      prevOk = prevOk && passed($('iv' + lv + 'Status').value);
+      eff[lv] = !prevOk ? '' : (w ? 'Waived' : $('iv' + lv + 'Status').value);
+      prevOk = prevOk && passed(eff[lv]);
     });
-    var offerOk = !$('ivLevelL3').disabled && passed($('ivL3Status').value);
+    var offerOk = !!eff.L3 && passed(eff.L3) && !waived(eff.L3);
     $('ivOfferBox').disabled = !offerOk;
     $('ivOfferLock').style.display = offerOk ? 'none' : '';
-    var l2ok = passed($('ivL1Status').value) && !$('ivLevelL2').disabled && passed($('ivL2Status').value);
-    var l3 = $('ivLevelL3').disabled ? '' : $('ivL3Status').value;
+    var l2ok = passed(eff.L1) && passed(eff.L2);
+    var l3 = waived(eff.L3) ? '' : eff.L3;
     var off0 = offerOk ? $('ivOffer').value : '';
     var hint;
     if (!l2ok) hint = '<em>Mark Onboarded</em> needs <strong>L1</strong> and <strong>L2</strong> Selected.';
-    else if (!l3) hint = '<strong style="color:#065f46">L1 and L2 Selected</strong>, no L3 added — <em>Mark Onboarded</em> will be available after you save.';
+    else if (!l3) hint = '<strong style="color:#065f46">L1 and L2 ' + ((waived(eff.L1) || waived(eff.L2)) ? 'done' : 'Selected') + '</strong>, ' + (waived(eff.L3) ? 'L3 waived' : 'no L3 added') + ' — <em>Mark Onboarded</em> will be available after you save.';
     else if (!passed(l3)) hint = 'L3 is <strong>' + l3.replace(/[&<>"]/g, '') + '</strong> — onboarding needs L3 Selected and Offer Accepted.';
     else if (off0 === 'Offer Accepted') hint = '<strong style="color:#065f46">L3 Selected and Offer Accepted</strong> — <em>Mark Onboarded</em> will be available after you save.';
     else if (off0 === 'Offer Declined') hint = 'Offer declined — saving closes the candidate as <strong>Offer Declined</strong>.';
@@ -6180,8 +6265,8 @@ function render_interview_modal(array $ivData): void {
     $('ivOnbHint').innerHTML = hint;
     var steps = [], lineDone = [];
     LV.forEach(function(lv){
-      var fs = $('ivLevel' + lv), st = fs.disabled ? '' : $('iv' + lv + 'Status').value;
-      steps.push({k: lv, label: fs.disabled ? 'Locked' : short(st), cls: tone(st)});
+      var st = eff[lv];
+      steps.push({k: lv, label: (st === '' && $('ivLevel' + lv).disabled) ? 'Locked' : short(st), cls: tone(st)});
     });
     var off = offerOk ? $('ivOffer').value : '';
     steps.push({k: 'Offer', label: off ? off.replace(/^Offer\s+/i,'') : 'Pending', cls: tone(off)});
@@ -6207,6 +6292,7 @@ function render_interview_modal(array $ivData): void {
       $('iv' + lv + 'Interviewer').value = cur.interviewer || '';
       $('iv' + lv + 'Feedback').value = cur.feedback || '';
       fill($('iv' + lv + 'Status'), D.opts[lv] || [], cur.status || '');
+      $('ivLevel' + lv).setAttribute('data-waived', waived(cur.status) ? '1' : '0');
     });
     fill($('ivOffer'), D.offer || [], r.offer || '');
     $('ivOffer').options[0].textContent = '— Select offer outcome —';
@@ -9569,6 +9655,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $umFlash['message'] = 'Enter the full name (2-150 characters).';
             } elseif (!filter_var($nuEmail, FILTER_VALIDATE_EMAIL) || strlen($nuEmail) > 190) {
                 $umFlash['message'] = 'Enter a valid email address.';
+            } elseif (organization_name_error($nuOrg) !== '') {
+                $umFlash['message'] = organization_name_error($nuOrg);
             } elseif (!in_array($nuRole, staff_role_keys(), true) || !isset($roleLabels[$nuRole])) {
                 $umFlash['message'] = 'Select a valid staff role.';
             } elseif ($nuRole === 'admin') {
@@ -9902,6 +9990,67 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         header('Location: ' . route_url('reports'));
         exit;
+    } elseif ($postAction === 'admin-waive-interview-level') {
+        // FIX20 (W2): Admin marks the latest level (one that has a result) as Waived, with a required reason (audited).
+        require_admin_operations();
+        $wvId = (int)($_POST['report_id'] ?? 0);
+        $wvLevel = (string)($_POST['level'] ?? '');
+        $wvReason = trim((string)preg_replace('/\s+/u', ' ', (string)($_POST['reason'] ?? '')));
+        $wvSt = db()->prepare('SELECT r.id, r.candidate_name, r.is_onboarded, r.onboarding_decision, r.offer_status, j.role_or_topic FROM candidate_evaluation_reports r JOIN assessment_generations a ON a.id=r.assessment_generation_id JOIN jd_uploads j ON j.id=a.source_material_id WHERE r.id=?');
+        $wvSt->execute([$wvId]);
+        $wvRow = $wvSt->fetch();
+        $wvLevels = $wvRow ? (load_report_interviews(db(), [$wvId])[$wvId] ?? []) : [];
+        $wvWhy = '';
+        $wvAllowed = $wvRow ? interview_waivable_level($wvLevels, $wvRow, $wvWhy) : '';
+        if (!$wvRow) {
+            $_SESSION['_flash'] = ['type' => 'error', 'message' => 'Evaluation report not found.'];
+        } elseif ($wvAllowed === '' || $wvAllowed !== $wvLevel) {
+            $_SESSION['_flash'] = ['type' => 'error', 'message' => $wvAllowed === '' ? 'This level cannot be waived. ' . $wvWhy : "Only {$wvAllowed} (the latest level added) can be waived."];
+        } elseif ((function_exists('mb_strlen') ? mb_strlen($wvReason, 'UTF-8') : strlen($wvReason)) < 5) {
+            $_SESSION['_flash'] = ['type' => 'error', 'message' => 'Enter the reason for waiving the level (at least 5 characters).'];
+        } else {
+            $wvReason = function_exists('mb_substr') ? mb_substr($wvReason, 0, 255, 'UTF-8') : substr($wvReason, 0, 255);
+            $old = $wvLevels[$wvLevel];
+            $wvPdo = db();
+            $wvOkNow = false;
+            $wvConf = '';
+            $wvWhyNow = '';
+            $wvPdo->beginTransaction();
+            try {
+                $wvConf = fixf_version_conflict($wvPdo, 'candidate_evaluation_reports', $wvId, $_POST['row_version'] ?? null);
+                $wvFresh = $wvPdo->prepare('SELECT id, is_onboarded, onboarding_decision, offer_status FROM candidate_evaluation_reports WHERE id=? FOR UPDATE');
+                $wvFresh->execute([$wvId]);
+                $wvFreshRow = $wvFresh->fetch() ?: [];
+                $wvNowLv = load_report_interviews($wvPdo, [$wvId])[$wvId] ?? [];
+                $wvOkNow = $wvConf === '' && $wvFreshRow && interview_waivable_level($wvNowLv, $wvFreshRow, $wvWhyNow) === $wvLevel && ($wvNowLv[$wvLevel] ?? null) == $old;
+                if ($wvOkNow) {
+                    $wvPdo->prepare("UPDATE candidate_interviews SET status='Waived', updated_by_user_id=? WHERE report_id=? AND level=? AND removed_at IS NULL")
+                        ->execute([(int)current_user()['id'], $wvId, $wvLevel]);
+                    fixf_bump_version($wvPdo, 'candidate_evaluation_reports', $wvId);
+                    $wvPdo->commit();
+                } else {
+                    $wvPdo->rollBack();
+                }
+            } catch (Throwable $e) {
+                if ($wvPdo->inTransaction()) {
+                    $wvPdo->rollBack();
+                }
+                throw $e;
+            }
+            if (!$wvOkNow) {
+                $_SESSION['_flash'] = ['type' => 'error', 'message' => $wvConf !== '' ? $wvConf : "The {$wvLevel} interview was changed by someone else in the meantime" . ($wvWhyNow !== '' ? ' (' . rtrim($wvWhyNow, '.') . ')' : '') . '. Nothing was waived. Reload the page and try again.'];
+                header('Location: ' . route_url('reports'));
+                exit;
+            }
+            record_audit('interview_level_waived', 'evaluation_report', $wvId, ['level' => $wvLevel, 'from' => $old['status'], 'to' => 'Waived', 'reason' => $wvReason]);
+            $wvCand = trim((string)$wvRow['candidate_name']) ?: 'Candidate';
+            $wvRole = trim((string)$wvRow['role_or_topic']) ?: 'Job Role';
+            notify_report_team(db(), $wvId, 'interview_level_waived', "{$wvLevel} interview waived: {$wvCand}", "An Admin waived the {$wvLevel} interview (was {$old['status']}) for {$wvCand} ({$wvRole}). Reason: {$wvReason}",
+                ['Candidate' => $wvCand, 'Job Role' => $wvRole, 'Level' => $wvLevel, 'Previous status' => $old['status'], 'Reason' => $wvReason], 'Interview Level Waived', '#7659D9', true);
+            $_SESSION['_flash'] = ['type' => 'success', 'message' => "{$wvLevel} interview waived for {$wvCand}. The Account Manager and recruiter were notified."];
+        }
+        header('Location: ' . route_url('reports'));
+        exit;
     } elseif ($postAction === 'admin-audit-purge') {
         // BA-Q9: run the audit-log retention purge now (the same routine as scripts/purge_audit_log.php).
         require_admin_operations();
@@ -10043,6 +10192,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
         if ($suName === '' || !filter_var($suEmail, FILTER_VALIDATE_EMAIL)) {
             $flash = ['type' => 'error', 'message' => 'Enter the Admin full name and a valid email address.'];
+        } elseif (organization_name_error($suOrg) !== '') {
+            $flash = ['type' => 'error', 'message' => organization_name_error($suOrg)];
         } elseif (!password_meets_policy($suPw)) {
             $flash = ['type' => 'error', 'message' => password_policy_error()];
         } elseif ($suPw !== $suPw2) {
@@ -12256,7 +12407,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
         } else {
             $amId = (int)current_user()['id'];
-            $chk = db()->prepare("SELECT r.id, r.candidate_name, a.source_material_id, i.id AS invitation_id, i.candidate_resume_id, j.role_or_topic, j.client_name, j.job_ref_code FROM candidate_evaluation_reports r JOIN assessment_generations a ON a.id=r.assessment_generation_id JOIN jd_uploads j ON j.id=a.source_material_id LEFT JOIN assessment_invitations i ON i.evaluation_report_id=r.id LEFT JOIN jd_assignments ja ON ja.source_material_id=j.id WHERE r.id=? AND (j.user_id=? OR ja.assigned_by_user_id=? OR LOWER(j.organization_name)=LOWER(?) OR ?=1) LIMIT 1");
+            $chk = db()->prepare("SELECT r.id, r.candidate_name, a.source_material_id, i.id AS invitation_id, i.candidate_resume_id, j.role_or_topic, j.client_name, j.client_id, j.job_ref_code FROM candidate_evaluation_reports r JOIN assessment_generations a ON a.id=r.assessment_generation_id JOIN jd_uploads j ON j.id=a.source_material_id LEFT JOIN assessment_invitations i ON i.evaluation_report_id=r.id LEFT JOIN jd_assignments ja ON ja.source_material_id=j.id WHERE r.id=? AND (j.user_id=? OR ja.assigned_by_user_id=? OR LOWER(j.organization_name)=LOWER(?) OR ?=1) LIMIT 1");
             $chk->execute([$reportId, $amId, $amId, (string)(current_user()['organization_name'] ?? ''), hz_sees_all_orgs()]);
             $repRow = $chk->fetch();
             $decErr = '';
@@ -12287,7 +12438,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         $decErr = 'This candidate is not On Hold, so there is nothing to resume.';
                     } elseif ($decision === 'hold' && $decPrev === 'on_hold') {
                         $decErr = 'This candidate is already On Hold.';
-                    } elseif ($decision === 'onboard' && client_requires_interviews($repRow['client_name'] ?? '') && ($onbIvReason = interview_onboard_block_reason(load_report_interviews($pdoDec, [$reportId])[$reportId] ?? [], (string)($curDecRow['offer_status'] ?? ''))) !== '') {
+                    } elseif ($decision === 'onboard' && client_requires_interviews($repRow['client_name'] ?? '', isset($repRow['client_id']) ? (int)$repRow['client_id'] : null) && ($onbIvReason = interview_onboard_block_reason(load_report_interviews($pdoDec, [$reportId])[$reportId] ?? [], (string)($curDecRow['offer_status'] ?? ''))) !== '') {
                         $decErr = 'Mark Onboarded is not available yet: ' . $onbIvReason;
                     } elseif ($decision === 'onboard') {
                         $decErr = job_vacancy_full_reason($pdoDec, $srcIdDec, $reportId, 'Mark Onboarded');
@@ -12456,13 +12607,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $ivErr = '';
         $repRow = null;
         if ($reportId > 0) {
-            $chk = db()->prepare("SELECT r.id, r.candidate_name, r.is_selected, r.is_onboarded, r.onboarding_decision, r.offer_status, j.id AS source_material_id, j.role_or_topic, j.client_name FROM candidate_evaluation_reports r JOIN assessment_generations a ON a.id=r.assessment_generation_id JOIN jd_uploads j ON j.id=a.source_material_id LEFT JOIN jd_assignments ja ON ja.source_material_id=j.id WHERE r.id=? AND (j.user_id=? OR ja.assigned_by_user_id=? OR ja.assigned_to_user_id=? OR LOWER(j.organization_name)=LOWER(?) OR ?=1) LIMIT 1");
+            $chk = db()->prepare("SELECT r.id, r.candidate_name, r.is_selected, r.is_onboarded, r.onboarding_decision, r.offer_status, j.id AS source_material_id, j.role_or_topic, j.client_name, j.client_id FROM candidate_evaluation_reports r JOIN assessment_generations a ON a.id=r.assessment_generation_id JOIN jd_uploads j ON j.id=a.source_material_id LEFT JOIN jd_assignments ja ON ja.source_material_id=j.id WHERE r.id=? AND (j.user_id=? OR ja.assigned_by_user_id=? OR ja.assigned_to_user_id=? OR LOWER(j.organization_name)=LOWER(?) OR ?=1) LIMIT 1");
             $chk->execute([$reportId, $amId, $amId, $amId, (string)(current_user()['organization_name'] ?? ''), hz_sees_all_orgs()]);
             $repRow = $chk->fetch() ?: null;
         }
         if (!$repRow) {
             $ivErr = 'Evaluation report not found or access denied.';
-        } elseif (!client_requires_interviews($repRow['client_name'] ?? '')) {
+        } elseif (!client_requires_interviews($repRow['client_name'] ?? '', isset($repRow['client_id']) ? (int)$repRow['client_id'] : null)) {
             $ivErr = 'This client does not require client interviews (Admin > Clients). Mark the candidate Onboarded directly.';
         } elseif (!empty($repRow['is_onboarded']) || strtolower((string)$repRow['onboarding_decision']) === 'onboarded') {
             $ivErr = 'This candidate is already onboarded.';
@@ -12489,6 +12640,9 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             foreach (interview_levels() as $lv) {
                 if (!$prevOk) {
                     break; // later levels stay untouched until the previous level is Selected
+                }
+                if (interview_is_waived($ivExisting[$lv]['status'] ?? '')) {
+                    continue; // FIX20 (W2): waived by an Admin; the Account Manager form cannot change it
                 }
                 $in = is_array($ivPost[$lv] ?? null) ? $ivPost[$lv] : [];
                 $d = trim((string)($in['date'] ?? ''));
@@ -16678,7 +16832,7 @@ JS;
     } elseif ($role === 'admin') {
         $execJoins = executive_report_joins_sql();
         $execOwner = executive_report_owner_expr();
-        $stmt=$db->query("SELECT r.*, j.role_or_topic AS job_role_title, j.client_name AS job_client_name, u.full_name AS owner_name, u.email AS owner_email, u.role AS owner_role FROM candidate_evaluation_reports r $execJoins LEFT JOIN users u ON u.id = $execOwner ORDER BY r.id DESC");
+        $stmt=$db->query("SELECT r.*, j.role_or_topic AS job_role_title, j.client_name AS job_client_name, j.client_id AS job_client_id, u.full_name AS owner_name, u.email AS owner_email, u.role AS owner_role FROM candidate_evaluation_reports r $execJoins LEFT JOIN users u ON u.id = $execOwner ORDER BY r.id DESC");
         $rows=$stmt->fetchAll();
         $execRepIcons = jd_assigned_meta_icons();
         $ivAdm = load_report_interviews($db, array_column($rows, 'id'));
@@ -16693,7 +16847,7 @@ JS;
             $isHold = $dec === 'on_hold';
             if (!empty($row['is_onboarded']) || in_array($dec, ['onboarded', 'rejected', 'offer_declined'], true) || (!$isHold && empty($row['is_selected']))) return $statusHtml;
             $client = (string)($row['job_client_name'] ?? '');
-            $ivNeeded = client_requires_interviews($client);
+            $ivNeeded = client_requires_interviews($client, isset($row['job_client_id']) ? (int)$row['job_client_id'] : null);
             $lvls = $ivAdm[$rid] ?? [];
             if ($ivNeeded) $ivModalData[$rid] = ['candidate' => (string)($row['candidate_name'] ?: 'Candidate'), 'role' => (string)($row['job_role_title'] ?? ''), 'client' => $client, 'levels' => (object)$lvls, 'offer' => (string)($row['offer_status'] ?? '')];
             $canOnb = !$ivNeeded || interview_onboard_allowed($lvls, $row['offer_status'] ?? '');
@@ -16711,13 +16865,18 @@ JS;
         };
         ob_start(); // PERF-06: paged by hz_paged_table()
         echo '<div class="panel"><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>false,'cols'=>[['col'=>'Job Role','mode'=>'text','always'=>true],['col'=>'Client','always'=>true],['col'=>'Owner','mode'=>'text','always'=>true],['col'=>'Owner role','always'=>true],['col'=>'Status','always'=>true]]]).'><tr><th>Candidate</th><th>Job Role</th><th>Client</th><th>Owner</th><th>Owner role</th><th>Score %</th><th>Points</th><th>Resume match</th><th>Status</th><th>Interviews</th><th>Created</th><th>Action</th></tr>';
-        foreach($rows as $row){$selBadge = !empty($row['is_selected']) ? '<span class="badge" style="background:#ecfdf5!important;color:#065f46!important">Selected</span>' : '<span class="badge" style="background:#f1f5f9!important;color:#475569!important">Unselected</span>'; $selBadge = report_pipeline_status_badge($row, 'Awaiting review') . fixf_reopen_note($row); echo '<tr><td><strong>'.e($row['candidate_name'] ?: 'Candidate').'</strong>'.(!empty($row['submitted_late']) ? ' <span class="badge" style="background:#fef3c7!important;color:#92400e!important">Submitted late</span>' : '').'</td><td>'.e(trim((string)($row['job_role_title'] ?? '')) ?: '—').'</td><td>'.e(trim((string)($row['job_client_name'] ?? '')) ?: jd_default_client_name()).'</td><td>'.e($row['owner_name'] ?: $row['owner_email'] ?: '—').'</td><td><span class="badge">'.e(role_display_label((string)($row['owner_role'] ?? ''))).'</span></td><td>'.report_score_pct_cell($row).'</td><td style="white-space:nowrap">'.report_points_text($row).'</td><td>'.e((string)$row['job_knowledge_match']).'%</td><td>'.$admDecision($row, $selBadge).'</td><td>'.(function () use ($row, $ivAdm, &$ivAdmAny): string { $lvls = $ivAdm[(int)$row['id']] ?? []; if (!$lvls) return '<span class="muted small">&mdash;</span>'; $why = ''; $rmLv = interview_removable_level($lvls, $row, $why); $out = render_interview_progress($lvls, (string)($row['offer_status'] ?? '')); if ($rmLv !== '') { $ivAdmAny = true; $out .= '<button type="button" class="secondary btn-sm" style="margin-top:6px" onclick="openRemoveLevel('.(int)$row['id'].', '.e(json_encode($rmLv)).', '.e(json_encode((string)($row['candidate_name'] ?: 'Candidate'))).', '.e(json_encode((string)$lvls[$rmLv]['status'])).')">Remove '.$rmLv.'</button>'; } return $out; })().'</td><td style="white-space:nowrap">'.e($row['created_at'] ? date('d M Y', strtotime((string)$row['created_at'])) : '—').'</td><td><div class="table-actions" style="flex-wrap:nowrap">'.render_open_report_btn((int)$row['id'], $execRepIcons['view'], 'icon-action-btn', true, 'View Evaluation Report').$admFeedback($row).'</div></td></tr>';}
+        foreach($rows as $row){$selBadge = !empty($row['is_selected']) ? '<span class="badge" style="background:#ecfdf5!important;color:#065f46!important">Selected</span>' : '<span class="badge" style="background:#f1f5f9!important;color:#475569!important">Unselected</span>'; $selBadge = report_pipeline_status_badge($row, 'Awaiting review') . fixf_reopen_note($row); echo '<tr><td><strong>'.e($row['candidate_name'] ?: 'Candidate').'</strong>'.(!empty($row['submitted_late']) ? ' <span class="badge" style="background:#fef3c7!important;color:#92400e!important">Submitted late</span>' : '').'</td><td>'.e(trim((string)($row['job_role_title'] ?? '')) ?: '—').'</td><td>'.e(trim((string)($row['job_client_name'] ?? '')) ?: jd_default_client_name()).'</td><td>'.e($row['owner_name'] ?: $row['owner_email'] ?: '—').'</td><td><span class="badge">'.e(role_display_label((string)($row['owner_role'] ?? ''))).'</span></td><td>'.report_score_pct_cell($row).'</td><td style="white-space:nowrap">'.report_points_text($row).'</td><td>'.e((string)$row['job_knowledge_match']).'%</td><td>'.$admDecision($row, $selBadge).'</td><td>'.(function () use ($row, $ivAdm, &$ivAdmAny): string { $lvls = $ivAdm[(int)$row['id']] ?? []; if (!$lvls) return '<span class="muted small">&mdash;</span>'; $why = ''; $rmLv = interview_removable_level($lvls, $row, $why); $out = render_interview_progress($lvls, (string)($row['offer_status'] ?? '')); if ($rmLv !== '') { $ivAdmAny = true; $out .= '<button type="button" class="secondary btn-sm" style="margin-top:6px" onclick="openRemoveLevel('.(int)$row['id'].', '.e(json_encode($rmLv)).', '.e(json_encode((string)($row['candidate_name'] ?: 'Candidate'))).', '.e(json_encode((string)$lvls[$rmLv]['status'])).')">Remove '.$rmLv.'</button>'; } $wvWhy = ''; $wvLv = interview_waivable_level($lvls, $row, $wvWhy); if ($wvLv !== '') { $ivAdmAny = true; $out .= '<button type="button" class="secondary btn-sm hz-waive-btn" style="margin-top:6px" title="Mark '.$wvLv.' as not applicable (Admin only, reason required)" onclick="openWaiveLevel('.(int)$row['id'].', '.e(json_encode($wvLv)).', '.e(json_encode((string)($row['candidate_name'] ?: 'Candidate'))).', '.e(json_encode((string)$lvls[$wvLv]['status'])).')">Waive '.$wvLv.'</button>'; } return $out; })().'</td><td style="white-space:nowrap">'.e($row['created_at'] ? date('d M Y', strtotime((string)$row['created_at'])) : '—').'</td><td><div class="table-actions" style="flex-wrap:nowrap">'.render_open_report_btn((int)$row['id'], $execRepIcons['view'], 'icon-action-btn', true, 'View Evaluation Report').$admFeedback($row).'</div></td></tr>';}
         if ($ivAdmAny) {
             echo '<style>.hz-iv-progress{display:flex;flex-wrap:wrap;gap:4px;margin-top:2px}.hz-iv-chip{display:inline-flex;align-items:center;gap:4px;font-size:11px;line-height:1;padding:4px 7px;border-radius:999px;border:1px solid;white-space:nowrap}.hz-iv-chip b{font-weight:700}</style>';
             echo '<div id="removeLevelModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="rmLvTitle" onclick="if(event.target===this)this.classList.remove(\'open\')"><div class="modal-dialog" style="width:min(520px,100%)"><form method="post" style="margin:0"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="admin-remove-interview-level"><input type="hidden" name="report_id" id="rmLvReport"><input type="hidden" name="level" id="rmLvLevel">'
                 .'<div class="modal-header"><h3 id="rmLvTitle" style="margin:0;font-weight:700;color:#252238">Remove interview level</h3><button type="button" class="modal-close" onclick="document.getElementById(\'removeLevelModal\').classList.remove(\'open\')" aria-label="Close">&times;</button></div>'
                 .'<div class="modal-body"><p id="rmLvText" style="margin:0 0 10px"></p><p class="muted small" style="margin:0 0 10px">Use this only for a level added by mistake. The level is hidden from the progress view and no longer counts for onboarding; the record and this reason are kept in the Audit Log. If the interview was still upcoming, the candidate is told it is cancelled.</p><label>Reason *<textarea name="reason" required minlength="5" maxlength="255" rows="3" class="hz-input"></textarea></label></div>'
                 .'<div class="modal-footer"><button type="button" class="secondary btn-sm" onclick="document.getElementById(\'removeLevelModal\').classList.remove(\'open\')">Cancel</button><button type="submit" class="btn btn-sm" style="background:#dc2626">Remove level</button></div></form></div></div>';
+            echo '<div id="waiveLevelModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="wvLvTitle" onclick="if(event.target===this)this.classList.remove(\'open\')"><div class="modal-dialog" style="width:min(520px,100%)"><form method="post" style="margin:0"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="admin-waive-interview-level"><input type="hidden" name="report_id" id="wvLvReport"><input type="hidden" name="level" id="wvLvLevel">'
+                .'<div class="modal-header"><h3 id="wvLvTitle" style="margin:0;font-weight:700;color:#252238">Waive interview level</h3><button type="button" class="modal-close" onclick="document.getElementById(\'waiveLevelModal\').classList.remove(\'open\')" aria-label="Close">&times;</button></div>'
+                .'<div class="modal-body"><p id="wvLvText" style="margin:0 0 10px"></p><p class="muted small" style="margin:0 0 10px">Use this when the level does not apply, for example a result recorded by mistake or a level the client dropped. The status becomes <strong>Waived</strong> and counts as cleared: a waived L1 or L2 lets the next level go ahead, and a waived L3 is treated as no L3. The previous status and this reason are kept in the Audit Log, and the Account Manager and recruiter are notified.</p><label>Reason *<textarea name="reason" required minlength="5" maxlength="255" rows="3" class="hz-input"></textarea></label></div>'
+                .'<div class="modal-footer"><button type="button" class="secondary btn-sm" onclick="document.getElementById(\'waiveLevelModal\').classList.remove(\'open\')">Cancel</button><button type="submit" class="btn btn-sm">Waive level</button></div></form></div></div>';
+            echo '<script>function openWaiveLevel(rid,lv,cand,st){document.getElementById("wvLvReport").value=rid;document.getElementById("wvLvLevel").value=lv;document.getElementById("wvLvText").textContent="Waive the "+lv+" interview (now "+st+") for "+cand+"?";document.getElementById("waiveLevelModal").classList.add("open");}</script>';
             echo '<script>function openRemoveLevel(rid,lv,cand,st){document.getElementById("rmLvReport").value=rid;document.getElementById("rmLvLevel").value=lv;document.getElementById("rmLvText").textContent="Remove the "+lv+" interview ("+st+") for "+cand+"?";document.getElementById("removeLevelModal").classList.add("open");}</script>';
         }
         if(!$rows)echo '<tr><td colspan="12" class="muted">No reports found.</td></tr>';
@@ -16726,7 +16885,7 @@ JS;
         if ($ivModalData) render_interview_modal($ivModalData);
     } else {
         $uidRep = (int)current_user()['id'];
-        $stmt=$db->prepare('SELECT DISTINCT r.*, j.role_or_topic, j.client_name, ofb.overall_status AS feedback_overall_status FROM candidate_evaluation_reports r JOIN assessment_generations a ON a.id=r.assessment_generation_id JOIN jd_uploads j ON j.id=a.source_material_id LEFT JOIN assessment_invitations i ON i.evaluation_report_id=r.id LEFT JOIN candidate_resumes cr ON cr.id=i.candidate_resume_id LEFT JOIN jd_assignments ja ON ja.source_material_id=j.id LEFT JOIN onboarding_feedback ofb ON ofb.id = (SELECT MAX(ofb2.id) FROM onboarding_feedback ofb2 WHERE ofb2.evaluation_report_id=r.id) WHERE j.user_id=? OR i.invited_by_user_id=? OR cr.uploaded_by_user_id=? OR ja.assigned_to_user_id=? ORDER BY r.id DESC');
+        $stmt=$db->prepare('SELECT DISTINCT r.*, j.role_or_topic, j.client_name, j.client_id AS job_client_id, ofb.overall_status AS feedback_overall_status FROM candidate_evaluation_reports r JOIN assessment_generations a ON a.id=r.assessment_generation_id JOIN jd_uploads j ON j.id=a.source_material_id LEFT JOIN assessment_invitations i ON i.evaluation_report_id=r.id LEFT JOIN candidate_resumes cr ON cr.id=i.candidate_resume_id LEFT JOIN jd_assignments ja ON ja.source_material_id=j.id LEFT JOIN onboarding_feedback ofb ON ofb.id = (SELECT MAX(ofb2.id) FROM onboarding_feedback ofb2 WHERE ofb2.evaluation_report_id=r.id) WHERE j.user_id=? OR i.invited_by_user_id=? OR cr.uploaded_by_user_id=? OR ja.assigned_to_user_id=? ORDER BY r.id DESC');
         $stmt->execute([$uidRep, $uidRep, $uidRep, $uidRep]);
         $rows=$stmt->fetchAll();
         $isAmViewer = ($role === 'account_manager');
@@ -16755,7 +16914,7 @@ JS;
             $isSelRow = !empty($row['is_selected']);
             $decRep = strtolower(trim((string)($row['onboarding_decision'] ?? '')));
             $isOnbRep = !empty($row['is_onboarded']) || $decRep === 'onboarded';
-            $ivNeeded = client_requires_interviews($row['client_name'] ?? '');
+            $ivNeeded = client_requires_interviews($row['client_name'] ?? '', isset($row['job_client_id']) ? (int)$row['job_client_id'] : null);
             $ivLevels = $ivByReport[$repIdRow] ?? [];
             $ivProgress = ($isAmViewer && $ivNeeded && !$isOnbRep && ($ivLevels || $isSelRow)) ? render_interview_progress($ivLevels, $row['offer_status'] ?? '') : '';
             $ivProgress .= $isAmViewer ? fixf_reopen_note($row, false) : '';
@@ -17352,16 +17511,22 @@ JS;
     ob_start(); // BA-G7 (Group O): CSV export of the Clients list
     echo '<div class="tw"><table class="hz-table"' . hz_filter_attr(['search' => false, 'cols' => [['col' => 'Client', 'mode' => 'text', 'always' => true], 'Client interviews required', 'Email candidates', 'Status']]) . '><thead><tr><th>Client</th><th>Client interviews required</th><th>Email candidates</th><th>Status</th><th>Jobs</th><th>Actions</th></tr></thead><tbody>';
     $jobCounts = [];
-    foreach ($db->query("SELECT client_name, COUNT(*) c FROM jd_uploads GROUP BY client_name")->fetchAll() as $jc) {
-        $jobCounts[strtolower(clean_client_name((string)$jc['client_name']))] = (int)$jc['c'];
+    $jobCountsById = []; // FIX20 (A1): jobs linked by client_id; jobs not linked yet are counted by name
+    foreach ($db->query("SELECT client_id, client_name, COUNT(*) c FROM jd_uploads GROUP BY client_id, client_name")->fetchAll() as $jc) {
+        if ($jc['client_id'] !== null) {
+            $jobCountsById[(int)$jc['client_id']] = ($jobCountsById[(int)$jc['client_id']] ?? 0) + (int)$jc['c'];
+        } else {
+            $jcKey = strtolower(clean_client_name((string)$jc['client_name']));
+            $jobCounts[$jcKey] = ($jobCounts[$jcKey] ?? 0) + (int)$jc['c'];
+        }
     }
     foreach (client_master_rows() as $c) {
         $cid = (int)$c['id'];
         $req = (int)$c['interviews_required'] === 1;
         $act = (int)$c['is_active'] === 1;
         $ntf = (int)($c['notify_candidates'] ?? 1) === 1;
-        $fxOpenJobsSt = $db->prepare("SELECT COUNT(*) FROM jd_uploads WHERE client_name=? AND COALESCE(NULLIF(job_status,''),'Open')='Open'");
-        $fxOpenJobsSt->execute([(string)$c['name']]);
+        $fxOpenJobsSt = $db->prepare("SELECT COUNT(*) FROM jd_uploads WHERE (client_id=? OR (client_id IS NULL AND client_name=?)) AND COALESCE(NULLIF(job_status,''),'Open')='Open'");
+        $fxOpenJobsSt->execute([$cid, (string)$c['name']]);
         $fxOpenJobs = (int)$fxOpenJobsSt->fetchColumn();
         $fxJobsTxt = $fxOpenJobs . ' open job' . ($fxOpenJobs === 1 ? '' : 's') . ' use' . ($fxOpenJobs === 1 ? 's' : '') . ' this client.';
         $fxAsk = [
@@ -17375,7 +17540,7 @@ JS;
         echo '<td><span class="badge" style="' . ($req ? 'background:#eaf2ff!important;color:#1d4ed8!important' : 'background:#f1f5f9!important;color:#475569!important') . '">' . ($req ? 'Yes' : 'No') . '</span></td>';
         echo '<td><span class="badge" style="' . ($ntf ? 'background:#eaf2ff!important;color:#1d4ed8!important' : 'background:#f1f5f9!important;color:#475569!important') . '">' . ($ntf ? 'Yes' : 'No') . '</span></td>';
         echo '<td><span class="badge" style="' . ($act ? 'background:#ecfdf5!important;color:#065f46!important' : 'background:#f1f5f9!important;color:#475569!important') . '">' . ($act ? 'Active' : 'Inactive') . '</span></td>';
-        echo '<td>' . ($jobCounts[strtolower((string)$c['name'])] ?? 0) . '</td><td><div class="hz-row-act">' . $btn('interviews_required', $req ? 0 : 1, 'interviews', 'Interviews required: ' . ($req ? 'Yes. Turn off' : 'No. Turn on'), $req) . $btn('notify_candidates', $ntf ? 0 : 1, 'mail', 'Email candidates: ' . ($ntf ? 'Yes. Turn off' : 'No. Turn on'), $ntf) . $btn('is_active', $act ? 0 : 1, 'power', $act ? 'Active. Deactivate' : 'Inactive. Activate', $act) . '</div></td></tr>';
+        echo '<td>' . (($jobCountsById[$cid] ?? 0) + ($jobCounts[strtolower((string)$c['name'])] ?? 0)) . '</td><td><div class="hz-row-act">' . $btn('interviews_required', $req ? 0 : 1, 'interviews', 'Interviews required: ' . ($req ? 'Yes. Turn off' : 'No. Turn on'), $req) . $btn('notify_candidates', $ntf ? 0 : 1, 'mail', 'Email candidates: ' . ($ntf ? 'Yes. Turn off' : 'No. Turn on'), $ntf) . $btn('is_active', $act ? 0 : 1, 'power', $act ? 'Active. Deactivate' : 'Inactive. Activate', $act) . '</div></td></tr>';
     }
     echo '</tbody></table></div>';
     echo hz_paged_table((string)ob_get_clean(), 'cl', 1000000);
