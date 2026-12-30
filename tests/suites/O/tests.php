@@ -374,7 +374,7 @@ t('G7-2', 'CSV injection: a cell starting with "-" is prefixed with an apostroph
     return [($rows[1][0] ?? '') === "'-$TAG User 1", json_encode($rows[1] ?? null)];
 });
 t('G7-3', 'filter chosen in the browser toolbar (by position) is applied: Role = HR only', function () use ($S, $TAG, $rowsOf) {
-    $rows = array_slice($rowsOf(get($S['adm'], '/user-management?um_q=' . rawurlencode($TAG) . '&hz_csv=um&um_fo[0][]=HR')), 1);
+    $rows = array_slice($rowsOf(get($S['adm'], '/user-management?um_q=' . rawurlencode($TAG) . '&hz_csv=um&um_fo[1][]=HR')), 1);
     $roles = array_values(array_unique(array_column($rows, 3)));
     return [count($rows) === 27 && $roles === ['HR'], 'rows=' . count($rows) . ' roles=' . json_encode($roles)];
 });

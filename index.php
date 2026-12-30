@@ -4599,6 +4599,18 @@ function hz_csv_send(string $key, array $headers, array $rowsHtml, array $filter
  * longer lists get a GET search/filter toolbar with the same columns as hz-table-filters.js, and only
  * the current page of rows is sent. Parameters: <key>_q (search), <key>_f[col][] (filters), <key>_p (page).
  */
+/** FIX18: empty-table picture with the table's own message under it (used inside a full-width <td>). */
+function hz_empty_state_html(string $msg): string {
+    $svg = '<svg class="hz-empty-img" width="120" height="96" viewBox="0 0 120 96" fill="none" aria-hidden="true" focusable="false">'
+        . '<ellipse cx="60" cy="86" rx="44" ry="6" fill="#ece7f8"/>'
+        . '<path d="M22 50 L34 22 H86 L98 50" stroke="#b9aee6" stroke-width="3" stroke-linejoin="round" fill="#f6f3ff"/>'
+        . '<rect x="22" y="50" width="76" height="30" rx="6" fill="#fff" stroke="#b9aee6" stroke-width="3"/>'
+        . '<path d="M22 50 H44 C44 58 50 62 60 62 C70 62 76 58 76 50 H98" stroke="#b9aee6" stroke-width="3" stroke-linejoin="round" fill="none"/>'
+        . '<path d="M48 34 H72 M52 41 H68" stroke="#d6cdf5" stroke-width="3" stroke-linecap="round"/>'
+        . '<circle cx="92" cy="16" r="3" fill="#d6cdf5"/><circle cx="26" cy="12" r="2" fill="#d6cdf5"/></svg>';
+    return '<div class="hz-empty-state" style="display:flex;flex-direction:column;align-items:center;gap:8px;padding:22px 12px;text-align:center">' . $svg . '<div class="muted small">' . e($msg) . '</div></div>';
+}
+
 function hz_paged_table(string $html, string $key, int $perPage = 50, ?array $defaultCfg = null): string {
     $low = strtolower($html);
     $tpos = strpos($low, '<table');
@@ -4744,7 +4756,7 @@ function hz_paged_table(string $html, string $key, int $perPage = 50, ?array $de
         }
         $tb .= '</div></details>';
     }
-    $tb .= '<button type="submit" class="secondary btn-sm hz-srv-go">Search</button><div class="hz-tf-right"><span class="hz-tf-count">' . ($hasFilter ? 'Showing ' . number_format($total) . ' of ' . number_format(count($data)) : number_format(count($data)) . ' record' . (count($data) === 1 ? '' : 's')) . '</span>';
+    $tb .= '<button type="submit" class="secondary btn-sm hz-srv-go">' . ((($cfg['search'] ?? 'Search...') !== false) ? 'Search' : 'Apply') . '</button><div class="hz-tf-right"><span class="hz-tf-count">' . ($hasFilter ? 'Showing ' . number_format($total) . ' of ' . number_format(count($data)) : number_format(count($data)) . ' record' . (count($data) === 1 ? '' : 's')) . '</span>';
     if ($hasFilter) $tb .= '<a class="hz-tf-clear" href="' . e(hz_list_url([$key . '_q' => null, $key . '_f' => null, $key . '_p' => null]) . '#' . $anchorId) . '">Clear filters</a>';
     $tb .= hz_csv_button($key) . '</div></form>';
     $pager = hz_render_pager($key . '_p', $page, $pages, $total, $perPage, '#' . $anchorId);
@@ -14160,7 +14172,7 @@ function render_assigned_jobs_table_panel(array $mergedJobs, string $returnTo = 
     }
     echo '</div></div>';
     ob_start(); // PERF-06
-    echo '<div class="hz-table-wrap"><div class="tw"><table class="hz-table"'.hz_filter_attr($isAdminView ? ['search'=>'Search job role, client, account manager or recruiter...','cols'=>['Client Name',['col'=>'Account Manager','mode'=>'text'],['col'=>'Recruiters','mode'=>'multi'],'Status']] : ['search'=>'Search job role or client...','cols'=>['Client Name','Status',['col'=>'SLA / Deadline','label'=>'SLA Status']]]).'><thead><tr>';
+    echo '<div class="hz-table-wrap"><div class="tw"><table class="hz-table"'.hz_filter_attr($isAdminView ? ['search'=>false,'cols'=>[['col'=>'Job Role','mode'=>'text','always'=>true],['col'=>'Client Name','always'=>true],['col'=>'Account Manager','mode'=>'text','always'=>true],['col'=>'Recruiters','mode'=>'multi'],['col'=>'Status','always'=>true]]] : ['search'=>false,'cols'=>[['col'=>'Job Role','mode'=>'text','always'=>true],['col'=>'Client Name','always'=>true],'Status',['col'=>'SLA / Deadline','label'=>'SLA Status']]]).'><thead><tr>';
     if ($isAdminView) {
         echo '<th>Job Role</th><th>Client Name</th><th>Account Manager</th><th>Recruiters</th><th>Status</th><th>Action</th>';
     } else {
@@ -14362,7 +14374,7 @@ function render_account_manager_dashboard(PDO $db, int $uid): void {
         $amJobEditPayload = [];
         $amJdTitlesMap = [];
         $amJdIdsList = [];
-        echo '<div class="hz-table-wrap"><div class="tw"><table class="hz-table" aria-label="Assigned Jobs and Status"'.hz_filter_attr(['search'=>'Search job role or client...','cols'=>['Client Name','Status']]).'><thead><tr><th>Job Role</th><th>Client Name</th><th>Assignees</th><th>Vacancies Filled</th><th>Resumes Uploaded</th><th>Status</th><th>Action</th></tr></thead><tbody>';
+        echo '<div class="hz-table-wrap"><div class="tw"><table class="hz-table" aria-label="Assigned Jobs and Status"'.hz_filter_attr(['search'=>false,'cols'=>[['col'=>'Job Role','mode'=>'text','always'=>true],['col'=>'Client Name','always'=>true],'Status']]).'><thead><tr><th>Job Role</th><th>Client Name</th><th>Assignees</th><th>Vacancies Filled</th><th>Resumes Uploaded</th><th>Status</th><th>Action</th></tr></thead><tbody>';
         foreach ($amJdPipelineRows as $jp) {
             $jId = (int)$jp['id'];
             $amJdIdsList[] = $jId;
@@ -16548,7 +16560,7 @@ JS;
             return '<form method="post" style="margin:0"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="open-onboarding-feedback"><input type="hidden" name="report_id" value="'.(int)$row['id'].'"><button type="submit" class="icon-action-btn" title="Onboarding Feedback" aria-label="Onboarding Feedback">'.$execRepIcons['feedback'].'</button></form>';
         };
         ob_start(); // PERF-06: paged by hz_paged_table()
-        echo '<div class="panel"><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search candidate, job, client or owner...','cols'=>[['col'=>'Job Role','mode'=>'text'],'Client',['col'=>'Owner','mode'=>'text'],'Owner role','Status']]).'><tr><th>Candidate</th><th>Job Role</th><th>Client</th><th>Owner</th><th>Owner role</th><th>Score %</th><th>Points</th><th>Resume match</th><th>Status</th><th>Interviews</th><th>Created</th><th>Action</th></tr>';
+        echo '<div class="panel"><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>false,'cols'=>[['col'=>'Job Role','mode'=>'text','always'=>true],['col'=>'Client','always'=>true],['col'=>'Owner','mode'=>'text','always'=>true],['col'=>'Owner role','always'=>true],['col'=>'Status','always'=>true]]]).'><tr><th>Candidate</th><th>Job Role</th><th>Client</th><th>Owner</th><th>Owner role</th><th>Score %</th><th>Points</th><th>Resume match</th><th>Status</th><th>Interviews</th><th>Created</th><th>Action</th></tr>';
         foreach($rows as $row){$selBadge = !empty($row['is_selected']) ? '<span class="badge" style="background:#ecfdf5!important;color:#065f46!important">Selected</span>' : '<span class="badge" style="background:#f1f5f9!important;color:#475569!important">Unselected</span>'; $selBadge = report_pipeline_status_badge($row, 'Awaiting review') . fixf_reopen_note($row); echo '<tr><td><strong>'.e($row['candidate_name'] ?: 'Candidate').'</strong>'.(!empty($row['submitted_late']) ? ' <span class="badge" style="background:#fef3c7!important;color:#92400e!important">Submitted late</span>' : '').'</td><td>'.e(trim((string)($row['job_role_title'] ?? '')) ?: '—').'</td><td>'.e(trim((string)($row['job_client_name'] ?? '')) ?: jd_default_client_name()).'</td><td>'.e($row['owner_name'] ?: $row['owner_email'] ?: '—').'</td><td><span class="badge">'.e(role_display_label((string)($row['owner_role'] ?? ''))).'</span></td><td>'.report_score_pct_cell($row).'</td><td style="white-space:nowrap">'.report_points_text($row).'</td><td>'.e((string)$row['job_knowledge_match']).'%</td><td>'.$admDecision($row, $selBadge).'</td><td>'.(function () use ($row, $ivAdm, &$ivAdmAny): string { $lvls = $ivAdm[(int)$row['id']] ?? []; if (!$lvls) return '<span class="muted small">&mdash;</span>'; $why = ''; $rmLv = interview_removable_level($lvls, $row, $why); $out = render_interview_progress($lvls, (string)($row['offer_status'] ?? '')); if ($rmLv !== '') { $ivAdmAny = true; $out .= '<button type="button" class="secondary btn-sm" style="margin-top:6px" onclick="openRemoveLevel('.(int)$row['id'].', '.e(json_encode($rmLv)).', '.e(json_encode((string)($row['candidate_name'] ?: 'Candidate'))).', '.e(json_encode((string)$lvls[$rmLv]['status'])).')">Remove '.$rmLv.'</button>'; } return $out; })().'</td><td style="white-space:nowrap">'.e($row['created_at'] ? date('d M Y', strtotime((string)$row['created_at'])) : '—').'</td><td><div class="table-actions" style="flex-wrap:nowrap">'.render_open_report_btn((int)$row['id'], $execRepIcons['view'], 'icon-action-btn', true, 'View Evaluation Report').$admFeedback($row).'</div></td></tr>';}
         if ($ivAdmAny) {
             echo '<style>.hz-iv-progress{display:flex;flex-wrap:wrap;gap:4px;margin-top:2px}.hz-iv-chip{display:inline-flex;align-items:center;gap:4px;font-size:11px;line-height:1;padding:4px 7px;border-radius:999px;border:1px solid;white-space:nowrap}.hz-iv-chip b{font-weight:700}</style>';
@@ -16829,7 +16841,13 @@ JS;
         . '</div>';
 
     echo '<section class="sec3"><div class="sh"><span class="si" style="background:#ece6ff;color:#5141a8">'.am_v3_svg('feedback', 20).'</span><div class="tdm sp"><h2>Post-Onboarding Feedback Tracker</h2><span class="cap">Collect and track monthly feedback from both Client / Hiring Manager and Onboarded Candidate. Adding the next cycle (+) enables 1 month after the last recorded feedback.</span></div><span class="badge">'.$totOnb.' onboarded</span></div>';
-    echo '<div class="hz-table-wrap"><div class="hz-table-toolbar"><div style="flex:1;min-width:220px;max-width:340px"><input class="hz-input" id="fbSearchInput" type="search" aria-label="Search feedback tracker" placeholder="Search candidate, job role, or client..." oninput="filterOnboardingFeedback()"></div><div class="sp"></div><div><select class="hz-input" id="fbStatusFilter" aria-label="Filter feedback status" onchange="filterOnboardingFeedback()" style="min-width:190px"><option value="all">All Feedback Statuses</option><option value="Awaiting Feedback">Awaiting Feedback</option><option value="Partial Feedback">Partial Feedback</option><option value="Completed">Completed</option><option value="Follow-up Required">Follow-up Required</option></select></div></div>';
+    $fbJobs = [];
+    foreach ($fbJsonMap as $fbD) { $fbJ = trim((string)($fbD['role_or_topic'] ?? '')); if ($fbJ !== '') $fbJobs[$fbJ] = true; }
+    $fbJobs = array_keys($fbJobs);
+    natcasesort($fbJobs);
+    $fbJobOpts = '<option value="all">All Job Roles</option>';
+    foreach ($fbJobs as $fbJ) $fbJobOpts .= '<option value="' . e($fbJ) . '">' . e($fbJ) . '</option>';
+    echo '<div class="hz-table-wrap"><div class="hz-table-toolbar"><div><select class="hz-input" id="fbJobFilter" aria-label="Filter by job role" onchange="filterOnboardingFeedback()" style="min-width:200px;max-width:320px">' . $fbJobOpts . '</select></div><div class="sp"></div><div><select class="hz-input" id="fbStatusFilter" aria-label="Filter feedback status" onchange="filterOnboardingFeedback()" style="min-width:190px"><option value="all">All Feedback Statuses</option><option value="Awaiting Feedback">Awaiting Feedback</option><option value="Partial Feedback">Partial Feedback</option><option value="Completed">Completed</option><option value="Follow-up Required">Follow-up Required</option></select></div></div>';
     echo '<div class="tw"><table id="onboardingFeedbackTable" class="hz-table"><thead><tr><th>Candidate</th><th>Job Role</th><th>Onboarded On</th><th>Client Feedback</th><th>Candidate Feedback</th><th>Overall Status</th><th>Action</th></tr></thead><tbody>';
     if (!$onbRows) {
         echo '<tr><td colspan="7" class="muted">No candidates onboarded yet. Mark a candidate as Onboarded from Evaluation Report to start collecting post-onboarding feedback.</td></tr>';
@@ -16845,12 +16863,11 @@ JS;
         foreach ($onbRows as $rItem) {
             $rKey = (int)$rItem['report_id'];
             $dMap = $fbJsonMap[$rKey];
-            $searchText = strtolower($dMap['candidate_name'].' '.$dMap['candidate_email'].' '.$dMap['job_ref_code'].' '.$dMap['role_or_topic'].' '.$dMap['client_name']);
             $canAdd = !empty($dMap['can_add_next']);
             $nextHint = $dMap['has_any_fb']
                 ? ($canAdd ? 'Add next monthly feedback' : 'Monthly feedback: enabled after 1 month' . ($dMap['next_eligible_date'] !== '' ? ' (' . $dMap['next_eligible_date'] . ')' : ''))
                 : 'Monthly feedback: record initial feedback first; next cycle enables after 1 month';
-            echo '<tr class="fb-row" data-status="'.e($dMap['overall_status']).'" data-search="'.e($searchText).'">';
+            echo '<tr class="fb-row" data-status="'.e($dMap['overall_status']).'" data-job="'.e(trim((string)$dMap['role_or_topic'])).'">';
             echo '<td><strong>'.e($dMap['candidate_name']).'</strong>'.($dMap['candidate_email'] !== '' ? '<br><span class="muted small">'.e($dMap['candidate_email']).'</span>' : '').'</td>';
             echo '<td><strong>'.e($dMap['role_or_topic']).'</strong></td>';
             echo '<td class="small">'.e($dMap['onboarded_at'] ? date('M d, Y', strtotime($dMap['onboarded_at'])) : '—').'</td>';
@@ -16904,12 +16921,13 @@ function quickFilterFeedback(st){
     if(tbl)tbl.scrollIntoView({behavior:'smooth',block:'start'});
 }
 function filterOnboardingFeedback(){
-    var q=(document.getElementById('fbSearchInput').value||'').toLowerCase().trim();
+    var jb=document.getElementById('fbJobFilter');
+    var job=jb?jb.value:'all';
     var st=document.getElementById('fbStatusFilter').value;
     document.querySelectorAll('.fb-row').forEach(function(tr){
         var okSt=(st==='all'||tr.getAttribute('data-status')===st);
-        var okQ=(!q||(tr.getAttribute('data-search')||'').indexOf(q)>=0);
-        tr.style.display=(okSt&&okQ)?'':'none';
+        var okJob=(job==='all'||tr.getAttribute('data-job')===job);
+        tr.style.display=(okSt&&okJob)?'':'none';
     });
 }
 function closeTakeFeedbackModal(){closeHzDatePicker();var m=document.getElementById('takeFeedbackModal');if(m)m.classList.remove('open');}
@@ -17133,7 +17151,7 @@ JS;
     echo '<label>Role *<select name="role" required>' . $roleOpts('recruiter') . '</select></label><button type="submit" class="btn">Create user</button></form></section>';
     echo '<section class="sec3"><div class="sh"><span class="si" style="background:#ece6ff;color:#5141a8">' . am_v3_svg('users', 20) . '</span><div class="tdm sp"><h2>Users</h2><span class="cap">Deactivate instead of deleting, so past evaluations keep their history. You cannot change your own role or status. Users cannot be made Admin here and Admin roles cannot be changed; the last active Admin is protected.</span></div></div>';
     ob_start(); // PERF-06
-    echo '<div class="tw"><table class="hz-table"' . hz_filter_attr(['search' => 'Search name, email or organization...', 'cols' => ['Role', 'Status']]) . '><thead><tr><th>Name</th><th>Email</th><th>Organization</th><th>Role</th><th>Status</th><th>Last sign-in</th><th>Actions</th></tr></thead><tbody>';
+    echo '<div class="tw"><table class="hz-table"' . hz_filter_attr(['search' => false, 'cols' => [['col' => 'Organization', 'always' => true], 'Role', 'Status']]) . '><thead><tr><th>Name</th><th>Email</th><th>Organization</th><th>Role</th><th>Status</th><th>Last sign-in</th><th>Actions</th></tr></thead><tbody>';
     foreach ($users as $u) {
         $uid = (int)$u['id'];
         $isMe = $uid === $meId;
@@ -17175,7 +17193,7 @@ JS;
     echo '<form method="post" class="panel hz-adm-form"><input type="hidden" name="_csrf" value="' . $csrf . '"><input type="hidden" name="_action" value="admin-client-add"><label style="flex:1 1 260px">Client name *<input name="name" required minlength="2" maxlength="120" pattern="[A-Za-z0-9\u00C0-\u024F .,&amp;()\'\-]+"></label><label class="hz-adm-check"><input type="checkbox" name="interviews_required" value="1" checked> Client interviews required (L1/L2/L3)</label><label class="hz-adm-check"><input type="checkbox" name="notify_candidates" value="1" checked> Email candidates about interviews</label><button type="submit" class="btn">Add client</button></form></section>';
     echo '<section class="sec3"><div class="sh"><span class="si" style="background:#ece6ff;color:#5141a8">' . am_v3_svg('opportunity', 20) . '</span><div class="tdm sp"><h2>Clients</h2><span class="cap">"Client interviews required" turns the L1/L2/L3 interview workflow on for that client\'s jobs. When it is No, the Account Manager can mark a Selected candidate Onboarded directly. "Email candidates" sends the candidate an email when an interview is Scheduled, Rescheduled or Cancelled; set it to No for clients who contact candidates themselves.</span></div></div>';
     ob_start(); // BA-G7 (Group O): CSV export of the Clients list
-    echo '<div class="tw"><table class="hz-table"' . hz_filter_attr(['search' => 'Search clients...', 'cols' => ['Client interviews required', 'Email candidates', 'Status']]) . '><thead><tr><th>Client</th><th>Client interviews required</th><th>Email candidates</th><th>Status</th><th>Jobs</th><th>Actions</th></tr></thead><tbody>';
+    echo '<div class="tw"><table class="hz-table"' . hz_filter_attr(['search' => false, 'cols' => [['col' => 'Client', 'mode' => 'text', 'always' => true], 'Client interviews required', 'Email candidates', 'Status']]) . '><thead><tr><th>Client</th><th>Client interviews required</th><th>Email candidates</th><th>Status</th><th>Jobs</th><th>Actions</th></tr></thead><tbody>';
     $jobCounts = [];
     foreach ($db->query("SELECT client_name, COUNT(*) c FROM jd_uploads GROUP BY client_name")->fetchAll() as $jc) {
         $jobCounts[strtolower(clean_client_name((string)$jc['client_name']))] = (int)$jc['c'];
@@ -17338,7 +17356,7 @@ JS;
         $vs->execute([$mlKey]);
         $vals = $vs->fetchAll();
     }
-    echo '<div class="tw"><table class="hz-table" id="masterValuesTable"' . hz_filter_attr(['search' => 'Search values...', 'cols' => ['Status']]) . '><thead><tr><th>Value</th>' . ($mlKey === 'location' ? '<th>State / country</th>' : '') . '<th>Status</th><th>In use</th><th>Rename</th><th>Actions</th></tr></thead><tbody>';
+    echo '<div class="tw"><table class="hz-table" id="masterValuesTable"' . hz_filter_attr(['search' => false, 'cols' => [['col' => 'Value', 'mode' => 'text', 'always' => true], ['col' => 'State / country', 'always' => true], 'Status']]) . '><thead><tr><th>Value</th>' . ($mlKey === 'location' ? '<th>State / country</th>' : '') . '<th>Status</th><th>In use</th><th>Rename</th><th>Actions</th></tr></thead><tbody>';
     if (!$vals) echo '<tr><td colspan="6" class="muted small">No values yet.</td></tr>';
     foreach ($vals as $v) {
         $vid = (int)$v['id'];
@@ -17369,9 +17387,9 @@ JS;
     $csrf = e(csrf_token());
     echo '<section class="sec3" id="closedRejectedCandidates" data-hz-tab="Rejected &amp; Offer Declined" data-hz-tab-count="' . count($rows) . '"><div class="sh"><span class="si" style="background:#fee4e2;color:#b91c1c">' . am_v3_svg('reports', 20) . '</span><div class="tdm sp"><h2>Rejected and Offer Declined candidates</h2><span class="cap">Reopening restores the status the candidate had before closing. Every reopen is written to the audit log and the team is notified.</span></div></div>';
     ob_start(); // PERF-06
-    echo '<div class="tw"><table class="hz-table"' . hz_filter_attr(['search' => 'Search candidate, job or reason...', 'cols' => ['Status', 'Client']]) . '><thead><tr><th>Candidate</th><th>Job Role</th><th>Client</th><th>Status</th><th>Reason</th><th>Closed by</th><th>Closed on</th><th>Reopen</th></tr></thead><tbody>';
+    echo '<div class="tw"><table class="hz-table"' . hz_filter_attr(['search' => false, 'cols' => [['col' => 'Job Role', 'mode' => 'text', 'always' => true], ['col' => 'Client', 'always' => true], ['col' => 'Status', 'always' => true], ['col' => 'Closed by', 'mode' => 'text']]]) . '><thead><tr><th>Candidate</th><th>Job Role</th><th>Client</th><th>Status</th><th>Reason</th><th>Closed by</th><th>Closed on</th><th>Reopen</th></tr></thead><tbody>';
     if (!$rows) {
-        echo '<tr><td colspan="8" class="muted small">No closed candidates.</td></tr>';
+        echo '<tr><td colspan="8">' . hz_empty_state_html('No closed candidates.') . '</td></tr>';
     }
     foreach ($rows as $r) {
         $isDecl = (string)$r['onboarding_decision'] === 'offer_declined';
@@ -17391,9 +17409,9 @@ JS;
     $fxCsrf = e(csrf_token());
     echo '<section class="sec3" id="disqualifiedCandidates" data-hz-tab="Disqualified" data-hz-tab-count="' . count($fxDq) . '"><div class="sh"><span class="si" style="background:#fee4e2;color:#b91c1c">' . am_v3_svg('reports', 20) . '</span><div class="tdm sp"><h2>Disqualified candidates</h2><span class="cap">Candidates disqualified during recruiter screening. Reinstate returns the candidate to the status before disqualification (Pending when it is not known); the reason is written to the audit log.</span></div></div>';
     ob_start(); // PERF-06
-    echo '<div class="tw"><table class="hz-table"' . hz_filter_attr(['search' => 'Search candidate or job...']) . '><thead><tr><th>Candidate</th><th>Job Role</th><th>Client</th><th>Status</th><th>Reason</th><th>Disqualified by</th><th>Disqualified on</th><th>Reinstate</th></tr></thead><tbody>';
+    echo '<div class="tw"><table class="hz-table"' . hz_filter_attr(['search' => false, 'cols' => [['col' => 'Job Role', 'mode' => 'text', 'always' => true], ['col' => 'Client', 'always' => true], ['col' => 'Disqualified by', 'mode' => 'text']]]) . '><thead><tr><th>Candidate</th><th>Job Role</th><th>Client</th><th>Status</th><th>Reason</th><th>Disqualified by</th><th>Disqualified on</th><th>Reinstate</th></tr></thead><tbody>';
     if (!$fxDq) {
-        echo '<tr><td colspan="8" class="muted small">No disqualified candidates.</td></tr>';
+        echo '<tr><td colspan="8">' . hz_empty_state_html('No disqualified candidates.') . '</td></tr>';
     }
     foreach ($fxDq as $r) {
         $fxDqNote = trim((string)preg_replace('/^Disqualified in recruiter screening[^:]*:\s*/', '', (string)($r['screening_notes'] ?? '')));
@@ -17654,7 +17672,7 @@ JS;
         $recentStmt=$db->prepare("SELECT STRAIGHT_JOIN r.id,r.candidate_name,r.total_score,r.max_score,r.job_knowledge_match,r.is_onboarded,r.is_selected,r.offer_status,r.closed_reason,r.onboarding_decision,r.created_at,u.full_name AS owner_name,u.email AS owner_email,u.role AS owner_role,j.role_or_topic FROM candidate_evaluation_reports r $execJoins JOIN users u ON u.id = $execOwner WHERE u.role IN ($rolePlaceholders){$execUScope}{$execJScope} ORDER BY r.id DESC LIMIT 10");
         $recentStmt->execute($visibleRoles);
         $recent=$recentStmt->fetchAll();
-        echo '<div id="execRecentSubmissionsPanel" class="panel" data-hz-tab-start="first" data-hz-tab="Recent Team Submissions" data-hz-tab-count="'.count($recent).'"><div class="kpi" style="margin-bottom:12px"><h2 style="margin:0">Recent Team Submissions</h2><a class="btn secondary btn-sm" href="'.e(route_url('team-matrix')).'">Open Team Matrix</a></div><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search candidate, job role or team member...','cols'=>[['col'=>'Job Role','mode'=>'text'],['col'=>'Team Member','mode'=>'text'],'Role','Status']]).'><tr><th>Candidate</th><th>Job Role</th><th>Team Member</th><th>Role</th><th>Score</th><th>Job Match</th><th>Status</th><th>Date</th></tr>';
+        echo '<div id="execRecentSubmissionsPanel" class="panel" data-hz-tab-start="first" data-hz-tab="Recent Team Submissions" data-hz-tab-count="'.count($recent).'"><div class="kpi" style="margin-bottom:12px"><h2 style="margin:0">Recent Team Submissions</h2><a class="btn secondary btn-sm" href="'.e(route_url('team-matrix')).'">Open Team Matrix</a></div><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>false,'cols'=>[['col'=>'Job Role','mode'=>'text','always'=>true],['col'=>'Team Member','mode'=>'text','always'=>true],'Role','Status']]).'><tr><th>Candidate</th><th>Job Role</th><th>Team Member</th><th>Role</th><th>Score</th><th>Job Match</th><th>Status</th><th>Date</th></tr>';
         foreach($recent as $row){
             $dec = strtolower(trim((string)($row['onboarding_decision'] ?? '')));
             $onbBadge = report_pipeline_status_badge($row); // AM-09: shared status labels
@@ -17786,7 +17804,7 @@ JS;
         echo '</div>';
 
         ob_start();
-        echo '<div id="teamMatrixPanel" class="panel" style="margin-top:18px" data-hz-tab-start="none" data-hz-tab="Team Matrix" data-hz-tab-count="'.count($teamRows).'"><form method="get" action="'.e(route_url('team-matrix')).'" class="template-toolbar" style="margin-top:0;margin-bottom:14px"><div style="flex:1;min-width:200px"><label>Search Team Member</label><input name="q" value="'.e($searchQ).'" placeholder="Name, email, or organization..." style="margin-bottom:0"></div><div style="min-width:180px"><label>Hierarchy Role</label><select name="role_filter" style="margin-bottom:0"><option value="all">All Visible Roles</option>';
+        echo '<div id="teamMatrixPanel" class="panel" style="margin-top:18px" data-hz-tab-start="first" data-hz-tab="Team Matrix" data-hz-tab-count="'.count($teamRows).'"><form method="get" action="'.e(route_url('team-matrix')).'" class="template-toolbar" style="margin-top:0;margin-bottom:14px"><div style="flex:1;min-width:200px"><label>Search Team Member</label><input name="q" value="'.e($searchQ).'" placeholder="Name, email, or organization..." style="margin-bottom:0"></div><div style="min-width:180px"><label>Hierarchy Role</label><select name="role_filter" style="margin-bottom:0"><option value="all">All Visible Roles</option>';
         foreach ($visibleRoles as $vr) {
             echo '<option value="'.e($vr).'"'.($filterRole===$vr?' selected':'').'>'.e(role_display_label($vr)).'</option>';
         }

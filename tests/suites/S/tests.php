@@ -140,7 +140,7 @@ t('S-DIR-2', 'A new browser session opens the directory in Cards view', function
 
 /* ------------------------------------------------------------ S-EXEC */
 foreach (['/team-matrix' => ['Team Matrix', 'Candidate Recruitment Performance']] as $path => $want) {
-    t('S-EXEC' . $path, "$path opens no table until a tab is pressed; the table is built then; kept after a filter reload", function () use ($sidA, $TABSTATE, $path, $want) {
+    t('S-EXEC' . $path, "$path opens on its first tab (FIX18); other tables are built when their tab is pressed; a reload of the same page keeps the tab that was pressed", function () use ($sidA, $TABSTATE, $path, $want) {
         $r = steps($sidA, $path, [
             ['js' => $TABSTATE],
             ['js' => '(function(){var b=document.querySelectorAll(".hz-tab-bar [role=tab]")[1];b.click();var p=document.getElementById(b.getAttribute("aria-controls"));return {filterReady:!!p.querySelector("table[data-hz-filter-ready=\"1\"]")||!p.querySelector("table[data-hz-filter]"),rows:p.querySelectorAll("tr").length};})()'],
@@ -150,8 +150,8 @@ foreach (['/team-matrix' => ['Team Matrix', 'Candidate Recruitment Performance']
         ]);
         [$a, $b, $c, , $e] = $r['values'];
         $n = count($a['tabs']);
-        $ok = $n >= 2 && ($want === null || $a['tabs'] === $want) && $a['visible'] === [] && $a['active'] === '' && $a['hint'] && $a['lazy'] === $n
-            && $b['rows'] > 0 && $b['filterReady'] && $c['visible'] === [$a['tabs'][1]] && !$c['hint'] && $c['lazy'] === $n - 1;
+        $ok = $n >= 2 && ($want === null || $a['tabs'] === $want) && $a['visible'] === [$a['tabs'][0]] && !$a['hint'] && $a['lazy'] === $n - 1
+            && $b['rows'] > 0 && $b['filterReady'] && $c['visible'] === [$a['tabs'][1]] && !$c['hint'] && $c['lazy'] === $n - 2 && $e['visible'] === [$a['tabs'][1]];
         return [$ok, 'tabs=[' . implode(' | ', $a['tabs']) . '], visible at start=' . count($a['visible']) . ', hint=' . yn($a['hint']) . ", not built=" . $a['lazy'] . '/' . $n . ', after press: ' . implode(',', $c['visible']) . ' (rows ' . $b['rows'] . ', filters ' . yn($b['filterReady']) . '), not built=' . $c['lazy'] . ', after reload=' . implode(',', $e['visible'])];
     });
 }
@@ -171,10 +171,10 @@ t('S-EXEC-dash', 'Executive Dashboard opens on Recent Team Submissions, also aft
         && $b['visible'] === [$a['tabs'][2]] && $c['visible'] === ['Recent Team Submissions'];
     return [$ok, 'tabs=[' . implode(' | ', $a['tabs']) . '], start=' . implode(',', $a['visible']) . ', not built=' . $a['lazy'] . ', pressed=' . implode(',', $b['visible']) . ', on return=' . implode(',', $c['visible'])];
 });
-t('S-EXEC-am', 'Account Manager: Team Matrix also opens with no table', function () use ($sidM, $TABSTATE) {
+t('S-EXEC-am', 'Account Manager: Team Matrix also opens on the Team Matrix tab', function () use ($sidM, $TABSTATE) {
     $r = steps($sidM, '/team-matrix', [['js' => $TABSTATE]]);
     $a = $r['values'][0];
-    return [count($a['tabs']) >= 2 && $a['visible'] === [] && $a['hint'], 'tabs=' . count($a['tabs']) . ', visible=' . count($a['visible'])];
+    return [count($a['tabs']) >= 2 && $a['visible'] === ['Team Matrix'] && !$a['hint'], 'tabs=' . count($a['tabs']) . ', visible=' . count($a['visible'])];
 });
 
 /* ------------------------------------------------------------ S-ALR */

@@ -26,6 +26,8 @@
             + ".hz-tf-menu label:hover{background:#f3efff}"
             + ".hz-tf-menu label.hz-tf-all{font-weight:600;border-bottom:1px solid #ece7f8;border-radius:8px 8px 0 0;margin-bottom:2px}"
             + ".hz-tf-menu input{width:auto!important;margin:0!important}"
+            + ".hz-tf-menu input.hz-tf-find{display:block;width:100%!important;box-sizing:border-box;min-height:34px;margin:0 0 6px!important;padding:0 10px;border:1px solid var(--hz-border-input,#d6d1e6);border-radius:8px;font:inherit;font-size:13px;background:#fff}"
+            + ".hz-tf-menu .hz-tf-none{padding:7px 10px;font-size:12.5px;color:var(--hz-text-secondary,#6f6b7d)}"
             + ".hz-tf-right{margin-left:auto;display:flex;align-items:center;gap:10px}"
             + ".hz-tf-count{font-size:12.5px;color:var(--hz-text-secondary,#6f6b7d);white-space:nowrap}"
             + ".hz-tf-clear{background:none!important;border:0!important;box-shadow:none!important;color:#5f4fcf!important;font:inherit;font-size:12.5px;font-weight:600;padding:0;min-height:0;cursor:pointer;text-decoration:underline}";
@@ -92,6 +94,31 @@
         return null;
     }
 
+    // FIX18: a long dropdown gets a box at the top that narrows its options as you type.
+    var FIND_MIN = 8;
+    function addFind(menu, label, options) {
+        if (options.length <= FIND_MIN || menu.querySelector(".hz-tf-find")) return null;
+        var find = document.createElement("input");
+        find.type = "search";
+        find.className = "hz-tf-find";
+        find.placeholder = "Type to find a " + norm(label).toLowerCase() + "...";
+        find.setAttribute("aria-label", "Find in " + norm(label));
+        find.setAttribute("autocomplete", "off");
+        var none = document.createElement("div");
+        none.className = "hz-tf-none";
+        none.textContent = "No matching options.";
+        none.style.display = "none";
+        menu.insertBefore(find, menu.firstChild);
+        menu.appendChild(none);
+        find.addEventListener("input", function () {
+            var q = norm(find.value).toLowerCase(), shown = 0;
+            options.forEach(function (l) { var ok = !q || norm(l.textContent).toLowerCase().indexOf(q) !== -1; l.style.display = ok ? "" : "none"; if (ok) shown++; });
+            none.style.display = shown ? "none" : "";
+        });
+        find.addEventListener("keydown", function (e) { if (e.key === "Enter") e.preventDefault(); });
+        return find;
+    }
+
     function buildDropdown(label, values, onChange) {
         var id = "hzTf" + (++uid);
         var wrap = document.createElement("div");
@@ -135,6 +162,7 @@
             menu.appendChild(l);
             return cb;
         });
+        var find = addFind(menu, label, cbs.map(function (c) { return c.parentNode; }));
         function selected() { return cbs.filter(function (c) { return c.checked; }).map(function (c) { return c.value; }); }
         function sync() {
             var sel = selected();
@@ -151,6 +179,7 @@
             document.querySelectorAll(".hz-tf-menu").forEach(function (m) { m.style.display = "none"; });
             menu.style.display = open ? "block" : "none";
             btn.setAttribute("aria-expanded", open ? "true" : "false");
+            if (open && find) { find.value = ""; find.dispatchEvent(new Event("input")); find.focus(); }
         });
         menu.addEventListener("click", function (e) { e.stopPropagation(); });
         wrap.appendChild(btn);
@@ -322,6 +351,14 @@
     }
 
     function initAll(root) {
+        (root || document).querySelectorAll(".hz-srv-toolbar details.hz-tf-multi").forEach(function (d) {
+            var menu = d.querySelector(".hz-tf-menu");
+            if (!menu) return;
+            var sumEl = d.querySelector(".hz-tf-sum");
+            var lbl = menu.getAttribute("aria-label") || (sumEl ? sumEl.textContent.replace(/^All\s+/, "") : "option");
+            var find = addFind(menu, lbl, Array.prototype.slice.call(menu.querySelectorAll("label")));
+            if (find) d.addEventListener("toggle", function () { if (d.open) find.focus(); });
+        });
         (root || document).querySelectorAll("table[data-hz-filter]").forEach(init);
         (root || document).querySelectorAll("table[data-hz-page]").forEach(initPager);
     }
@@ -342,4 +379,76 @@
     window.hzInitTableFilters = initAll;
     if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", function () { initAll(); });
     else initAll();
+})();
+
+/*
+ * FIX18: table cells show one line; longer content ends in "..." and the full text appears as a tooltip on hover.
+ * Cells with buttons, forms or inputs are left as they are, so every action stays visible and usable.
+ * Opt out with data-hz-noclamp on the table or the cell.
+ */
+(function () {
+    "use strict";
+    var SKIP_CELL = "form,button,input,select,textarea,details,iframe,canvas,.hz-empty-state,[data-hz-noclamp]";
+    (function css() {
+        if (document.getElementById("hzClampStyles")) return;
+        var st = document.createElement("style");
+        st.id = "hzClampStyles";
+        st.textContent = ".hz-clamp-in{display:-webkit-box!important;-webkit-box-orient:vertical!important;-webkit-line-clamp:1;line-clamp:1;overflow:hidden!important;max-width:26em;overflow-wrap:break-word}"
+            + ".hz-clamp-in>div,.hz-clamp-in>p{display:inline!important;margin:0!important}.hz-clamp-in>div::before,.hz-clamp-in>p::before{content:\" \"}.hz-clamp-in br{display:none}"
+            + ".hz-clamp-in.is-cut{cursor:help}";
+        (document.head || document.documentElement).appendChild(st);
+    })();
+    function fullText(el) {
+        var parts = [];
+        Array.prototype.forEach.call(el.childNodes, function (n) {
+            var t = String(n.textContent || "").replace(/\s+/g, " ").trim();
+            if (!t) return;
+            var block = n.nodeType === 1 && /^(DIV|P|BR)$/.test(n.tagName);
+            if (block || !parts.length) parts.push(t); else parts[parts.length - 1] += " " + t;
+        });
+        return parts.join(" · ");
+    }
+    function clampCell(td) {
+        if (td._hzClamp) return;
+        td._hzClamp = true;
+        if (td.closest("[data-hz-noclamp],table.hz-cand-cards,.hz-tf-menu")) return;
+        if (td.querySelector(SKIP_CELL)) return;
+        // Bars and other drawn blocks (a <div> with no text) keep their own layout.
+        if (Array.prototype.some.call(td.querySelectorAll("div"), function (d) { return !String(d.textContent || "").trim(); })) return;
+        var tr = td.parentNode;
+        if (tr && tr.cells && tr.cells.length === 1 && (td.colSpan || 1) > 1) return; // empty / message row
+        if (!td.firstChild || !String(td.textContent || "").trim()) return;
+        var inner = document.createElement("div");
+        inner.className = "hz-clamp-in";
+        while (td.firstChild) inner.appendChild(td.firstChild);
+        td.appendChild(inner);
+    }
+    function isCut(el) { return el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1; }
+    // Tooltip only when something is hidden; measured on hover so hidden tabs and resized windows are right.
+    document.addEventListener("mouseover", function (e) {
+        var el = e.target && e.target.closest ? e.target.closest(".hz-clamp-in") : null;
+        if (!el) return;
+        var cut = isCut(el);
+        el.classList.toggle("is-cut", cut);
+        if (cut) {
+            var t = fullText(el);
+            if (el.getAttribute("title") !== t) el.setAttribute("title", t);
+        } else if (el.hasAttribute("title")) {
+            el.removeAttribute("title");
+        }
+    }, true);
+    function run(root) {
+        (root || document).querySelectorAll("table td").forEach(clampCell);
+    }
+    var pending = null;
+    function later() { if (pending) return; pending = setTimeout(function () { pending = null; run(); }, 120); }
+    function start() {
+        run();
+        if (window.MutationObserver) new MutationObserver(function (ms) {
+            for (var i = 0; i < ms.length; i++) { if (ms[i].addedNodes && ms[i].addedNodes.length) { later(); return; } }
+        }).observe(document.body, { childList: true, subtree: true });
+    }
+    window.hzClampCells = run;
+    if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", start);
+    else start();
 })();
