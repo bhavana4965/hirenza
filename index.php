@@ -2576,8 +2576,9 @@ function hz_admin_page_css(): string {
         . '.hz-adm{display:flex;flex-direction:column;gap:22px;min-width:0}'
         . '.hz-adm .hz-adm-form{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end}'
         . '.hz-adm .hz-adm-form>label{flex:1 1 160px;margin:0!important}'
+        . '.hz-adm #auditFilterForm>label{flex:1 1 130px;min-width:0}' // FIX14b: the six filters and the buttons share one line on a desktop screen
         . '.hz-adm .hz-adm-form input:not([type=checkbox]),.hz-adm .hz-adm-form select{margin:4px 0 0!important;height:40px;min-height:40px}'
-        . '.hz-adm .hz-adm-form .hz-adm-check{flex:0 0 auto;display:flex;gap:8px;align-items:center;height:40px;margin:0!important;white-space:nowrap}'
+        . '.hz-adm .hz-adm-form .hz-adm-check{flex:0 0 auto;display:flex!important;gap:8px;align-items:center;height:40px;margin:0!important;white-space:nowrap}'
         . '.hz-adm .hz-adm-form .hz-adm-check input{width:auto;height:auto;min-height:0;margin:0!important}'
         . '.hz-adm .hz-adm-form>button,.hz-adm .hz-adm-form>.hz-adm-btns{flex:0 0 auto;margin:0}'
         . '.hz-adm .hz-adm-form>button{height:40px;min-height:40px;padding-top:0;padding-bottom:0}'
@@ -9382,6 +9383,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $umFlash['message'] = 'Enter a valid email address.';
             } elseif (!in_array($nuRole, staff_role_keys(), true) || !isset($roleLabels[$nuRole])) {
                 $umFlash['message'] = 'Select a valid staff role.';
+            } elseif ($nuRole === 'admin') {
+                $umFlash['message'] = 'Admin accounts cannot be created here. Choose Account Manager, Recruiter or HR.';
             } else {
                 $dup = db()->prepare('SELECT id FROM users WHERE LOWER(email)=? LIMIT 1');
                 $dup->execute([$nuEmail]);
@@ -9412,6 +9415,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $umFlash['message'] = 'Select a valid staff role.';
             } elseif ($newRole === $oldRole) {
                 $umFlash = ['type' => 'info', 'message' => 'Role unchanged.'];
+            } elseif ($newRole === 'admin') {
+                $umFlash['message'] = 'A user cannot be changed to Admin here. Choose Account Manager, Recruiter or HR.';
             } elseif ($oldRole === 'admin' && (int)$target['is_active'] === 1 && $countActiveAdmins() <= 1) {
                 $umFlash['message'] = 'This is the last active Admin. Make another user an Admin first.';
             } else {
@@ -11176,7 +11181,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         require_opportunity_manager_operations();
         $stmt = db()->prepare('DELETE FROM role_templates WHERE id=? AND (user_id=? OR ?=1) AND is_system=0');
         $stmt->execute([(int)$_POST['template_id'], current_user()['id'], hz_sees_all_orgs()]);
-        $_SESSION['_flash'] = ['type' => 'success', 'message' => 'Template removed.'];
+        // FIX14: report a delete that removed nothing (a template of someone else, a built-in one, or one already gone).
+        $_SESSION['_flash'] = $stmt->rowCount() > 0
+            ? ['type' => 'success', 'message' => 'Template removed.']
+            : ['type' => 'error', 'message' => 'Nothing was removed: you can delete only templates you created (an Admin can delete any custom template), and built-in templates cannot be deleted.'];
         $retRoute = safe_return_route($_POST['return_to'] ?? null, 'role-templates', ['role-templates', 'opportunities', 'source', 'dimensions']);
         if (in_array($retRoute, ['opportunities', 'source'], true)) {
             $_SESSION['opp_panel_open'] = true;
@@ -13077,7 +13085,7 @@ function layout_start(string $title, string $action): void {
             default => 'pg-' . preg_replace('/[^a-z0-9_-]/i', '-', $action),
         };
         echo '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><base href="'.e(app_base_path().'/').'"><title>Hirenza - '.e($title).'</title><link rel="icon" type="image/svg+xml" href="assets/hirenza-icon-color.svg?v='.$icoVer.'"><link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin><link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Open+Sans:wght@400;600;700&display=swap"><link rel="stylesheet" href="css/tokens.css?v='.$tokVer.'"><link rel="stylesheet" href="css/components.css?v='.$cmpVer.'"><link rel="stylesheet" href="css/app-shell.css?v='.$shlVer.'"><link rel="stylesheet" href="css/app-v3.css?v='.$v3Ver.'"><link rel="stylesheet" href="css/app-v3-extras.css?v='.$extVer.'"><link rel="stylesheet" href="css/responsive.css?v='.(int)@filemtime(__DIR__ . '/css/responsive.css').'">'.custom_validation_js().'</head><body>';
-        echo '<script>(function(){try{if(localStorage.getItem("hz_sidebar_collapsed")==="1")document.body.classList.add("sidebar-collapsed");}catch(_e){}})();</script>';
+        echo '<script>document.body.classList.add("sidebar-collapsed");</script>'; // FIX14b: every page starts with the sidebar collapsed
         echo '<div class="hz-root ap v3 '.e($pgClass).'"><aside class="sb sidebar"><div class="sb-head"><a class="sb-logo" href="'.e(route_url($action)).'" aria-label="Hirenza — Where Talent Meets Intelligence."><img class="sb-full" src="assets/hirenza-logo-white.svg?v='.$wLogoVer.'" alt="Hirenza — Where Talent Meets Intelligence."><img class="sb-ico" src="assets/hirenza-icon-white.svg?v='.$wIcoVer.'" alt="Hirenza"></a><button type="button" id="sidebarCollapseBtn" class="sb-toggle-btn" title="Menu" aria-label="Toggle menu" aria-expanded="false" onclick="if(window.matchMedia&amp;&amp;window.matchMedia(&quot;(max-width: 720px)&quot;).matches){this.setAttribute(&quot;aria-expanded&quot;,document.body.classList.toggle(&quot;sb-mobile-open&quot;)?&quot;true&quot;:&quot;false&quot;);}else{toggleHzSidebar();}"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/></svg></button></div><nav aria-label="Main">';
         if ($role === 'candidate') {
             echo '<div class="sb-g">Candidate Workspace</div>';
@@ -13198,7 +13206,7 @@ function layout_start(string $title, string $action): void {
     :root{--hz-primary:#7659D9;--hz-deep-purple:#473582;--hz-text-primary:#252238;--hz-text-secondary:#6F6B7D;--hz-border:#E8E5F0;--hz-bg:#F8F7FC}*{box-sizing:border-box}body{margin:0;font-family:"Open Sans",system-ui,sans-serif;color:var(--hz-text-primary);background:var(--hz-bg)}.shell{min-height:100vh;display:flex}.sidebar{background:var(--hz-deep-purple);color:white;padding:20px 14px;width:248px}.nav a{display:flex;align-items:center;gap:10px;color:#e0d9ff;text-decoration:none;padding:9px 12px;border-radius:8px;margin:3px 0}.nav a:hover,.nav a.active{background:var(--hz-primary);color:white}.main{flex:1;padding:24px 32px}.top{display:flex;justify-content:space-between;align-items:center;margin-bottom:24px;position:relative}.top h1{margin:0}.cards,.stats{display:grid;grid-template-columns:repeat(4,minmax(150px,1fr));gap:20px;margin-bottom:24px}.card,.panel{background:#fff;border:1px solid var(--hz-border);border-radius:12px;padding:20px 24px}.metric{font-size:30px;font-weight:700;margin-top:8px}.muted{color:var(--hz-text-secondary)}input,textarea,select{width:100%;border:1px solid #DCD8E8;border-radius:8px;padding:10px 12px;margin:4px 0 14px;background:#fff}textarea{min-height:100px}button,.btn{border:0;border-radius:8px;background:var(--hz-primary);color:#fff;padding:0 18px;font-weight:600;text-decoration:none;cursor:pointer;display:inline-flex;align-items:center}.error{color:#C53C3C}.success{color:#147B54}.grid2{display:grid;grid-template-columns:1fr 1fr;gap:20px}table{width:100%;border-collapse:collapse;background:#fff;border:1px solid var(--hz-border)}th,td{text-align:left;padding:12px 16px;border-bottom:1px solid var(--hz-border)}th{background:var(--hz-bg)}.badge{padding:4px 10px;border-radius:6px;background:#F0EAFE;color:#6F51D7;font-size:12px}.actions{display:flex;justify-content:space-between;margin-top:20px}.is-invalid{border-color:#C53C3C!important;box-shadow:0 0 0 3px rgba(197,60,60,.22)!important}.field-error{color:#C53C3C;font-size:13px;margin:-8px 0 10px;display:none}@media(max-width:700px){.shell{display:block}.sidebar{display:none}.main{padding:16px}.cards,.stats{grid-template-columns:1fr 1fr}.grid2{grid-template-columns:1fr}}
     </style><link rel="stylesheet" href="style.css?v='.$cssVer.'">'.custom_validation_js().'</head><body>';
     if ($action === 'candidate-assessment') return;
-    echo '<script>(function(){try{if(localStorage.getItem("hz_sidebar_collapsed")==="1")document.body.classList.add("sidebar-collapsed");}catch(_e){}})();</script>';
+    echo '<script>document.body.classList.add("sidebar-collapsed");</script>'; // FIX14b: every page starts with the sidebar collapsed
     echo '<div class="shell"><aside class="sidebar"><div class="sidebar-brand-row"><a class="brand" href="'.e(route_url($action)).'" title="Hirenza — Where Talent Meets Intelligence."><img class="brand-logo-white" src="assets/hirenza-logo-white.png?v='.$logoVer.'" alt="Hirenza — Where Talent Meets Intelligence."><img class="brand-mark-white" src="assets/hirenza-mark-white.png?v='.$markWhiteVer.'" alt="Hirenza"></a><button type="button" id="sidebarCollapseBtn" class="sidebar-toggle-btn" title="Collapse / Expand Sidebar" aria-label="Toggle Sidebar" onclick="toggleHzSidebar()"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="3" y1="12" x2="21" y2="12"/><line x1="3" y1="6" x2="21" y2="6"/><line x1="3" y1="18" x2="21" y2="18"/></svg></button></div><nav class="nav">';
     $role = $user['role'] ?? 'recruiter';
     if ($role === 'candidate') {
@@ -13274,10 +13282,10 @@ function layout_end(): void {
     echo '<script src="'.e(app_base_path().'/assets/js/hz-table-filters.js?v='.$tfVer).'" defer></script>';
     if (is_am_v3_layout()) {
         echo '</div></main>';
-        echo '<script>function toggleHzSidebar(){var c=document.body.classList.toggle("sidebar-collapsed");try{localStorage.setItem("hz_sidebar_collapsed",c?"1":"0");}catch(_e){}}</script>';
+        echo '<script>function toggleHzSidebar(){document.body.classList.toggle("sidebar-collapsed");}</script>';
     } else {
         echo '</div></main></div>';
-        echo '<script>function toggleHzSidebar(){var c=document.body.classList.toggle("sidebar-collapsed");try{localStorage.setItem("hz_sidebar_collapsed",c?"1":"0");}catch(_e){}}</script>';
+        echo '<script>function toggleHzSidebar(){document.body.classList.toggle("sidebar-collapsed");}</script>';
     }
     if ($user) {
         $timeoutMs = SESSION_IDLE_TIMEOUT * 1000;
@@ -16461,9 +16469,35 @@ JS;
         $execRepIcons = jd_assigned_meta_icons();
         $ivAdm = load_report_interviews($db, array_column($rows, 'id'));
         $ivAdmAny = false;
+        // FIX14: Admin has the Account Manager's decision rights over all organisations: Schedule Interview, Mark Onboarded,
+        // Hold / Resume and Reject, with the same gates (the server checks them again in am-onboarding-decision).
+        $ivModalData = [];
+        $ivIcon = '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/><path d="M8 15h2v2H8z"/></svg>';
+        $admDecision = function (array $row, string $statusHtml) use ($ivAdm, $execRepIcons, $ivIcon, &$ivModalData): string {
+            $rid = (int)$row['id'];
+            $dec = strtolower(trim((string)($row['onboarding_decision'] ?? '')));
+            $isHold = $dec === 'on_hold';
+            if (!empty($row['is_onboarded']) || in_array($dec, ['onboarded', 'rejected', 'offer_declined'], true) || (!$isHold && empty($row['is_selected']))) return $statusHtml;
+            $client = (string)($row['job_client_name'] ?? '');
+            $ivNeeded = client_requires_interviews($client);
+            $lvls = $ivAdm[$rid] ?? [];
+            if ($ivNeeded) $ivModalData[$rid] = ['candidate' => (string)($row['candidate_name'] ?: 'Candidate'), 'role' => (string)($row['job_role_title'] ?? ''), 'client' => $client, 'levels' => (object)$lvls, 'offer' => (string)($row['offer_status'] ?? '')];
+            $canOnb = !$ivNeeded || interview_onboard_allowed($lvls, $row['offer_status'] ?? '');
+            $badge = $isHold ? '<span class="badge" style="background:#fef3c7!important;color:#92400e!important">On Hold</span>' : '<span class="badge" style="background:#ecfdf5!important;color:#065f46!important">'.(!empty($row['reopened_at']) ? 'Reopened' : 'Selected').'</span>';
+            $holdSince = ($isHold && !empty($row['on_hold_at'])) ? '<div class="muted small" style="margin-top:4px">On hold since '.e(date('d M Y', strtotime((string)$row['on_hold_at']))).'</div>' : '';
+            return '<form method="post" style="margin:0;display:flex;gap:6px;flex-wrap:nowrap;align-items:center"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="am-onboarding-decision"><input type="hidden" name="report_id" value="'.$rid.'"><input type="hidden" name="return_to" value="reports">'.$badge
+                .($ivNeeded ? '<button type="button" class="icon-action-btn" title="Schedule Interview" aria-label="Schedule Interview" onclick="openInterviewModal('.$rid.')">'.$ivIcon.'</button>' : '')
+                .($canOnb ? '<button type="submit" name="decision" value="onboard" class="icon-action-btn" title="Mark Onboarded" aria-label="Mark Onboarded">'.$execRepIcons['onboard'].'</button>' : '')
+                .($isHold ? '<button type="submit" name="decision" value="resume" class="icon-action-btn" title="Resume (remove hold)" aria-label="Resume (remove hold)">'.$execRepIcons['reopen_role'].'</button>' : '<button type="submit" name="decision" value="hold" class="icon-action-btn" title="Hold" aria-label="Hold">'.$execRepIcons['hold'].'</button>')
+                .'<button type="submit" name="decision" value="reject" class="icon-action-btn icon-danger" title="Reject" aria-label="Reject">'.$execRepIcons['close_role'].'</button></form>'.$holdSince.fixf_reopen_note($row);
+        };
+        $admFeedback = function (array $row) use ($execRepIcons): string {
+            if (empty($row['is_onboarded']) && strtolower(trim((string)($row['onboarding_decision'] ?? ''))) !== 'onboarded') return '';
+            return '<form method="post" style="margin:0"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="open-onboarding-feedback"><input type="hidden" name="report_id" value="'.(int)$row['id'].'"><button type="submit" class="icon-action-btn" title="Onboarding Feedback" aria-label="Onboarding Feedback">'.$execRepIcons['feedback'].'</button></form>';
+        };
         ob_start(); // PERF-06: paged by hz_paged_table()
         echo '<div class="panel"><div style="overflow-x:auto"><table'.hz_filter_attr(['search'=>'Search candidate, job, client or owner...','cols'=>[['col'=>'Job Role','mode'=>'text'],'Client',['col'=>'Owner','mode'=>'text'],'Owner role','Status']]).'><tr><th>Candidate</th><th>Job Role</th><th>Client</th><th>Owner</th><th>Owner role</th><th>Score %</th><th>Points</th><th>Resume match</th><th>Status</th><th>Interviews</th><th>Created</th><th>Action</th></tr>';
-        foreach($rows as $row){$selBadge = !empty($row['is_selected']) ? '<span class="badge" style="background:#ecfdf5!important;color:#065f46!important">Selected</span>' : '<span class="badge" style="background:#f1f5f9!important;color:#475569!important">Unselected</span>'; $selBadge = report_pipeline_status_badge($row, 'Awaiting review') . fixf_reopen_note($row); echo '<tr><td><strong>'.e($row['candidate_name'] ?: 'Candidate').'</strong>'.(!empty($row['submitted_late']) ? ' <span class="badge" style="background:#fef3c7!important;color:#92400e!important">Submitted late</span>' : '').'</td><td>'.e(trim((string)($row['job_role_title'] ?? '')) ?: '—').'</td><td>'.e(trim((string)($row['job_client_name'] ?? '')) ?: jd_default_client_name()).'</td><td>'.e($row['owner_name'] ?: $row['owner_email'] ?: '—').'</td><td><span class="badge">'.e(role_display_label((string)($row['owner_role'] ?? ''))).'</span></td><td>'.report_score_pct_cell($row).'</td><td style="white-space:nowrap">'.report_points_text($row).'</td><td>'.e((string)$row['job_knowledge_match']).'%</td><td>'.$selBadge.'</td><td>'.(function () use ($row, $ivAdm, &$ivAdmAny): string { $lvls = $ivAdm[(int)$row['id']] ?? []; if (!$lvls) return '<span class="muted small">&mdash;</span>'; $why = ''; $rmLv = interview_removable_level($lvls, $row, $why); $out = render_interview_progress($lvls, (string)($row['offer_status'] ?? '')); if ($rmLv !== '') { $ivAdmAny = true; $out .= '<button type="button" class="secondary btn-sm" style="margin-top:6px" onclick="openRemoveLevel('.(int)$row['id'].', '.e(json_encode($rmLv)).', '.e(json_encode((string)($row['candidate_name'] ?: 'Candidate'))).', '.e(json_encode((string)$lvls[$rmLv]['status'])).')">Remove '.$rmLv.'</button>'; } return $out; })().'</td><td style="white-space:nowrap">'.e($row['created_at'] ? date('d M Y', strtotime((string)$row['created_at'])) : '—').'</td><td>'.render_open_report_btn((int)$row['id'], $execRepIcons['view'], 'icon-action-btn', true, 'View Evaluation Report').'</td></tr>';}
+        foreach($rows as $row){$selBadge = !empty($row['is_selected']) ? '<span class="badge" style="background:#ecfdf5!important;color:#065f46!important">Selected</span>' : '<span class="badge" style="background:#f1f5f9!important;color:#475569!important">Unselected</span>'; $selBadge = report_pipeline_status_badge($row, 'Awaiting review') . fixf_reopen_note($row); echo '<tr><td><strong>'.e($row['candidate_name'] ?: 'Candidate').'</strong>'.(!empty($row['submitted_late']) ? ' <span class="badge" style="background:#fef3c7!important;color:#92400e!important">Submitted late</span>' : '').'</td><td>'.e(trim((string)($row['job_role_title'] ?? '')) ?: '—').'</td><td>'.e(trim((string)($row['job_client_name'] ?? '')) ?: jd_default_client_name()).'</td><td>'.e($row['owner_name'] ?: $row['owner_email'] ?: '—').'</td><td><span class="badge">'.e(role_display_label((string)($row['owner_role'] ?? ''))).'</span></td><td>'.report_score_pct_cell($row).'</td><td style="white-space:nowrap">'.report_points_text($row).'</td><td>'.e((string)$row['job_knowledge_match']).'%</td><td>'.$admDecision($row, $selBadge).'</td><td>'.(function () use ($row, $ivAdm, &$ivAdmAny): string { $lvls = $ivAdm[(int)$row['id']] ?? []; if (!$lvls) return '<span class="muted small">&mdash;</span>'; $why = ''; $rmLv = interview_removable_level($lvls, $row, $why); $out = render_interview_progress($lvls, (string)($row['offer_status'] ?? '')); if ($rmLv !== '') { $ivAdmAny = true; $out .= '<button type="button" class="secondary btn-sm" style="margin-top:6px" onclick="openRemoveLevel('.(int)$row['id'].', '.e(json_encode($rmLv)).', '.e(json_encode((string)($row['candidate_name'] ?: 'Candidate'))).', '.e(json_encode((string)$lvls[$rmLv]['status'])).')">Remove '.$rmLv.'</button>'; } return $out; })().'</td><td style="white-space:nowrap">'.e($row['created_at'] ? date('d M Y', strtotime((string)$row['created_at'])) : '—').'</td><td><div class="table-actions" style="flex-wrap:nowrap">'.render_open_report_btn((int)$row['id'], $execRepIcons['view'], 'icon-action-btn', true, 'View Evaluation Report').$admFeedback($row).'</div></td></tr>';}
         if ($ivAdmAny) {
             echo '<style>.hz-iv-progress{display:flex;flex-wrap:wrap;gap:4px;margin-top:2px}.hz-iv-chip{display:inline-flex;align-items:center;gap:4px;font-size:11px;line-height:1;padding:4px 7px;border-radius:999px;border:1px solid;white-space:nowrap}.hz-iv-chip b{font-weight:700}</style>';
             echo '<div id="removeLevelModal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="rmLvTitle" onclick="if(event.target===this)this.classList.remove(\'open\')"><div class="modal-dialog" style="width:min(520px,100%)"><form method="post" style="margin:0"><input type="hidden" name="_csrf" value="'.e(csrf_token()).'"><input type="hidden" name="_action" value="admin-remove-interview-level"><input type="hidden" name="report_id" id="rmLvReport"><input type="hidden" name="level" id="rmLvLevel">'
@@ -16475,6 +16509,7 @@ JS;
         if(!$rows)echo '<tr><td colspan="12" class="muted">No reports found.</td></tr>';
         echo '</table></div></div>';
         echo hz_paged_table((string)ob_get_clean(), 'rep');
+        if ($ivModalData) render_interview_modal($ivModalData);
     } else {
         $uidRep = (int)current_user()['id'];
         $stmt=$db->prepare('SELECT DISTINCT r.*, j.role_or_topic, j.client_name, ofb.overall_status AS feedback_overall_status FROM candidate_evaluation_reports r JOIN assessment_generations a ON a.id=r.assessment_generation_id JOIN jd_uploads j ON j.id=a.source_material_id LEFT JOIN assessment_invitations i ON i.evaluation_report_id=r.id LEFT JOIN candidate_resumes cr ON cr.id=i.candidate_resume_id LEFT JOIN jd_assignments ja ON ja.source_material_id=j.id LEFT JOIN onboarding_feedback ofb ON ofb.id = (SELECT MAX(ofb2.id) FROM onboarding_feedback ofb2 WHERE ofb2.evaluation_report_id=r.id) WHERE j.user_id=? OR i.invited_by_user_id=? OR cr.uploaded_by_user_id=? OR ja.assigned_to_user_id=? ORDER BY r.id DESC');
@@ -17034,6 +17069,7 @@ JS;
         $h = '';
         foreach (staff_role_keys() as $rk) {
             if (!isset($roleLabels[$rk])) continue;
+            if ($rk === 'admin' && $sel !== 'admin') continue; // FIX14b: no user is created as, or changed to, Admin here
             $h .= '<option value="' . e($rk) . '"' . ($rk === $sel ? ' selected' : '') . '>' . e($roleLabels[$rk]) . '</option>';
         }
         return $h;
