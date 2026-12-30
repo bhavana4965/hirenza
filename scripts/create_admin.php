@@ -19,6 +19,12 @@ if (PHP_SAPI !== 'cli') {
 $email = strtolower(trim((string)($argv[1] ?? '')));
 $name = trim((string)preg_replace('/\s+/u', ' ', (string)($argv[2] ?? '')));
 $org = trim((string)preg_replace('/\s+/u', ' ', (string)($argv[3] ?? '')));
+// FIX20 (A2): same rule as the user forms.
+$orgLen = function_exists('mb_strlen') ? mb_strlen($org, 'UTF-8') : strlen($org);
+if ($org !== '' && ($orgLen < 2 || $orgLen > 150 || !preg_match("/^[\\p{L}\\p{N}][\\p{L}\\p{N} .,&'()\\/-]*$/u", $org))) {
+    fwrite(STDERR, "The organization name must be 2-150 characters: letters, numbers, spaces and . , & ' ( ) / -, starting with a letter or number.\n");
+    exit(1);
+}
 $nameLen = function_exists('mb_strlen') ? mb_strlen($name, 'UTF-8') : strlen($name);
 if (!filter_var($email, FILTER_VALIDATE_EMAIL) || strlen($email) > 190 || $nameLen < 2 || $nameLen > 150) {
     fwrite(STDERR, "Usage: php scripts/create_admin.php <email> \"<full name, 2-150 characters>\" [\"<organization>\"]\n");
