@@ -120,7 +120,7 @@ t('S-CC-2', 'Reinstate returns to the Disqualified tab', function () {
 
 /* ------------------------------------------------------------ S-DIR */
 t('S-DIR-1', 'Recruiters Directory: Cards by default, List shows a table of the same members, Cards again', function () use ($sidA) {
-    $st = '(function(){var g=document.getElementById("recruitersCardsGrid"),l=document.getElementById("recruitersListView");return {cards:!!g&&g.offsetParent!==null,list:!!l&&l.offsetParent!==null,nCards:document.querySelectorAll(".dir-card").length,nRows:document.querySelectorAll("#recruitersListView tbody tr").length,pressed:(document.querySelector("[data-dir-view][aria-pressed=true]")||{}).textContent||""};})()';
+    $st = '(function(){var g=document.getElementById("recruitersCardsGrid"),l=document.getElementById("recruitersListView");return {cards:!!g&&g.offsetParent!==null,list:!!l&&l.offsetParent!==null,nCards:document.querySelectorAll(".dir-card").length,nRows:document.querySelectorAll("#recruitersListView tbody tr").length,pressed:((document.querySelector("[data-dir-view][aria-pressed=true]")||{getAttribute:function(){return "";}}).getAttribute("aria-label")||"")||""};})()';
     $r = steps($sidA, '/recruiters-list', [
         ['js' => $st],
         ['js' => '(function(){document.querySelector("[data-dir-view=list]").click();return 1;})()'], ['js' => $st],
@@ -129,13 +129,13 @@ t('S-DIR-1', 'Recruiters Directory: Cards by default, List shows a table of the 
     ]);
     $v = $r['values'];
     [$a, $b, $c, $d] = [$v[0], $v[2], $v[4], $v[6]];
-    $ok = $a['cards'] && !$a['list'] && $a['pressed'] === 'Cards' && $a['nCards'] > 0 && $a['nCards'] === $a['nRows']
-        && $b['list'] && !$b['cards'] && $b['pressed'] === 'List' && $c['list'] && $d['cards'] && !$d['list'];
+    $ok = $a['cards'] && !$a['list'] && $a['pressed'] === 'Card view' && $a['nCards'] > 0 && $a['nCards'] === $a['nRows']
+        && $b['list'] && !$b['cards'] && $b['pressed'] === 'List view' && $c['list'] && $d['cards'] && !$d['list'];
     return [$ok, 'default cards=' . yn($a['cards']) . ', cards=' . $a['nCards'] . ', list rows=' . $a['nRows'] . ', after List: list=' . yn($b['list']) . ', kept after reload=' . yn($c['list']) . ', back to cards=' . yn($d['cards'])];
 });
 t('S-DIR-2', 'A new browser session opens the directory in Cards view', function () use ($sidA) {
-    $r = steps($sidA, '/recruiters-list', [['js' => '(document.querySelector("[data-dir-view][aria-pressed=true]")||{}).textContent||""']]);
-    return [$r['values'][0] === 'Cards', 'pressed=' . $r['values'][0]];
+    $r = steps($sidA, '/recruiters-list', [['js' => '(document.querySelector("[data-dir-view][aria-pressed=true]")||{getAttribute:function(){return "";}}).getAttribute("aria-label")||""']]);
+    return [$r['values'][0] === 'Card view', 'pressed=' . $r['values'][0]];
 });
 
 /* ------------------------------------------------------------ S-EXEC */
