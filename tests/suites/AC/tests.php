@@ -4,7 +4,6 @@
 //            (Admin Evaluation Reports interview chips after a waive; User Management Locked + Active badges)
 //   AC-CLAMP Plain text cells are still cut to one line, and their sizing text collapses runs of whitespace
 // Creates its own tagged fixtures in the QA database.
-// Creates its own tagged fixtures in the QA database.
 error_reporting(E_ALL);
 $BASE = rtrim($argv[1] ?? 'http://localhost/talentAssessmentAI_qa', '/');
 $DBN = $argv[2] ?? 'hz_qa';
