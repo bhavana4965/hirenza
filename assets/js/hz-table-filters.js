@@ -400,6 +400,7 @@
  * FIX18: table cells show one line; longer content ends in "..." and the full text appears as a tooltip on hover.
  * Cells with buttons, forms or inputs are left as they are, so every action stays visible and usable.
  * Opt out with data-hz-noclamp on the table or the cell.
+ * FIX21: cells holding two or more badges or chips (interview levels, Locked + Active) are left as they are, so none is hidden.
  */
 (function () {
     "use strict";
@@ -429,6 +430,7 @@
         td._hzClamp = true;
         if (td.closest("[data-hz-noclamp],table.hz-cand-cards,.hz-tf-menu")) return;
         if (td.querySelector(SKIP_CELL)) return;
+        if (td.querySelector(".hz-iv-progress") || td.querySelectorAll(".badge,.hz-iv-chip,.chip,.pill").length > 1) return;
         // Bars and other drawn blocks (a <div> with no text) keep their own layout.
         if (Array.prototype.some.call(td.querySelectorAll("div"), function (d) { return !String(d.textContent || "").trim(); })) return;
         var tr = td.parentNode;
@@ -438,7 +440,7 @@
         inner.className = "hz-clamp-in";
         while (td.firstChild) inner.appendChild(td.firstChild);
         td.appendChild(inner);
-        td.setAttribute("data-hz-sz", String(inner.textContent || "").replace(/s+/g, " ").trim());
+        td.setAttribute("data-hz-sz", String(inner.textContent || "").replace(/\s+/g, " ").trim());
     }
     function isCut(el) { return el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1; }
     // Tooltip only when something is hidden; measured on hover so hidden tabs and resized windows are right.
