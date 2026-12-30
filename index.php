@@ -9411,6 +9411,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $oldRole = (string)$target['role'];
             if ($oldRole === 'candidate') {
                 $umFlash['message'] = 'Candidate accounts cannot be given a staff role. Create a new staff account instead.';
+            } elseif ($oldRole === 'admin') {
+                $umFlash['message'] = 'Admin roles cannot be changed here. Deactivate the account instead if it is no longer needed.';
             } elseif (!in_array($newRole, staff_role_keys(), true) || !isset($roleLabels[$newRole])) {
                 $umFlash['message'] = 'Select a valid staff role.';
             } elseif ($newRole === $oldRole) {
@@ -13280,6 +13282,16 @@ function layout_end(): void {
     global $user;
     $tfVer = (int)@filemtime(__DIR__ . '/assets/js/hz-table-filters.js');
     echo '<script src="'.e(app_base_path().'/assets/js/hz-table-filters.js?v='.$tfVer).'" defer></script>';
+    // FIX15: an Apply-filter button (data-hz-apply) stays disabled until a field of its form differs from what the page loaded with.
+    echo '<style>button[data-hz-apply]:disabled{opacity:.5;cursor:not-allowed}</style><script>(function(){'
+        . 'function vals(f){var o=[];[].forEach.call(f.elements,function(e){if(!e.name||e.name==="_csrf"||e.name==="_action"||e.type==="submit"||e.type==="button"||e.type==="reset")return;'
+        . 'if(e.type==="checkbox"||e.type==="radio"){if(e.checked)o.push(e.name+"="+e.value);}else if(e.multiple){o.push(e.name+"="+[].filter.call(e.options,function(x){return x.selected;}).map(function(x){return x.value;}).join(","));}else{o.push(e.name+"="+e.value);}});return o.join("&");}'
+        . 'function init(){[].forEach.call(document.querySelectorAll("button[data-hz-apply]"),function(b){var f=b.form;if(!f||b._hzAp)return;b._hzAp=1;var start=vals(f);'
+        . 'var sync=function(){var same=vals(f)===start;b.disabled=same;if(same)b.setAttribute("title","Change a filter to apply it");else b.removeAttribute("title");};sync();'
+        . '["input","change","click","keyup"].forEach(function(ev){f.addEventListener(ev,function(){setTimeout(sync,0);});});});}'
+        . 'if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",function(){setTimeout(init,0);});else setTimeout(init,0);'
+        . 'var t;new MutationObserver(function(){clearTimeout(t);t=setTimeout(init,0);}).observe(document.body,{childList:true,subtree:true});' // tabs that build their content when opened
+        . '})();</script>';
     if (is_am_v3_layout()) {
         echo '</div></main>';
         echo '<script>function toggleHzSidebar(){document.body.classList.toggle("sidebar-collapsed");}</script>';
@@ -13894,7 +13906,7 @@ function render_recruiter_hr_dashboard(PDO $db, int $uid): void {
         echo '<option value="'.e($ao).'"'.($filterAssess===$ao?' selected':'').'>'.e($ao).'</option>';
     }
     echo '</select></div>';
-    echo '<div style="grid-column:1 / -1;display:flex;gap:10px;justify-content:flex-end;margin-top:4px"><button type="submit" name="sub_cmd" value="reset" class="secondary btn-sm">Reset Filters</button><button type="submit" name="sub_cmd" value="apply" class="btn-sm">Apply Filters</button></div></form></div>';
+    echo '<div style="grid-column:1 / -1;display:flex;gap:10px;justify-content:flex-end;margin-top:4px"><button type="submit" name="sub_cmd" value="reset" class="secondary btn-sm">Reset Filters</button><button type="submit" name="sub_cmd" value="apply" class="btn-sm" data-hz-apply>Apply Filters</button></div></form></div>';
 
     render_qualified_and_rejected_sections($subRows, true, 'dashboard');
     echo '</div>';
@@ -17078,7 +17090,7 @@ JS;
     echo '<form method="post" class="panel hz-adm-form"><input type="hidden" name="_csrf" value="' . $csrf . '"><input type="hidden" name="_action" value="admin-user-create">';
     echo '<label>Full name *<input name="full_name" required maxlength="150"></label><label>Email *<input type="email" name="email" required maxlength="190"></label><label>Organization<input name="organization_name" maxlength="150" list="hzOrgNames" autocomplete="off" value="' . e((string)(current_user()['organization_name'] ?? '')) . '" title="Pick an existing organisation to keep one spelling per company"></label>' . organization_datalist_html(db(), 'hzOrgNames') . '';
     echo '<label>Role *<select name="role" required>' . $roleOpts('recruiter') . '</select></label><button type="submit" class="btn">Create user</button></form></section>';
-    echo '<section class="sec3"><div class="sh"><span class="si" style="background:#ece6ff;color:#5141a8">' . am_v3_svg('users', 20) . '</span><div class="tdm sp"><h2>Users</h2><span class="cap">Deactivate instead of deleting, so past evaluations keep their history. You cannot change your own role or status, and the last active Admin is protected.</span></div></div>';
+    echo '<section class="sec3"><div class="sh"><span class="si" style="background:#ece6ff;color:#5141a8">' . am_v3_svg('users', 20) . '</span><div class="tdm sp"><h2>Users</h2><span class="cap">Deactivate instead of deleting, so past evaluations keep their history. You cannot change your own role or status. Users cannot be made Admin here and Admin roles cannot be changed; the last active Admin is protected.</span></div></div>';
     ob_start(); // PERF-06
     echo '<div class="tw"><table class="hz-table"' . hz_filter_attr(['search' => 'Search name, email or organization...', 'cols' => ['Role', 'Status']]) . '><thead><tr><th>Name</th><th>Email</th><th>Organization</th><th>Role</th><th>Status</th><th>Last sign-in</th><th>Actions</th></tr></thead><tbody>';
     foreach ($users as $u) {
@@ -17090,7 +17102,7 @@ JS;
         $tone = $active ? 'background:#ecfdf5!important;color:#065f46!important' : 'background:#f1f5f9!important;color:#475569!important';
         echo '<tr><td><strong>' . e((string)($u['full_name'] ?: '—')) . '</strong>' . ($isMe ? ' <span class="muted small">(you)</span>' : '') . '</td><td style="overflow-wrap:anywhere;min-width:170px">' . e((string)$u['email']) . '</td><td>' . e((string)($u['organization_name'] ?? '—')) . '</td>';
         echo '<td data-filter-value="' . e($roleLabels[(string)$u['role']] ?? (string)$u['role']) . '">';
-        if ($isMe || $isCand) {
+        if ($isMe || $isCand || (string)$u['role'] === 'admin') { // FIX15: an Admin's role is not changed here
             echo e($roleLabels[(string)$u['role']] ?? (string)$u['role']);
         } else {
             echo '<form method="post" class="hz-inline" onsubmit="return hzfRoleConfirm(this, ' . e(json_encode((string)($u['full_name'] ?: $u['email']))) . ', ' . e(json_encode($roleLabels[(string)$u['role']] ?? (string)$u['role'])) . ')"><input type="hidden" name="_csrf" value="' . $csrf . '"><input type="hidden" name="_action" value="admin-user-role"><input type="hidden" name="user_id" value="' . $uid . '"><select name="role" style="min-width:150px" aria-label="Role">' . $roleOpts((string)$u['role']) . '</select>' . hz_admin_icon_btn('save', 'Save role') . '</form>';
@@ -17225,7 +17237,7 @@ JS;
     echo '</select></label><label>From<input type="date" name="from" value="' . e($alF['from']) . '"></label><label>To<input type="date" name="to" value="' . e($alF['to']) . '"></label>';
     echo '<label>Search<input type="search" name="q" maxlength="100" value="' . e($alF['q']) . '" placeholder="Actor, action or details"></label>';
     $alQuery = array_filter(['actor' => $alF['actor'] ?: null, 'act' => $alF['act'], 'entity' => $alF['entity'], 'from' => $alF['from'], 'to' => $alF['to'], 'q' => $alF['q']], static fn($v): bool => $v !== null && $v !== '');
-    echo '<div class="hz-adm-btns"><button type="submit" class="btn-sm">Apply</button><a class="icon-action-btn" href="' . e(route_url('audit-log')) . '" title="Reset filters" aria-label="Reset filters">' . hz_admin_icon('reset') . '</a><a class="icon-action-btn" id="auditExportCsv" href="' . e(route_url('audit-log', $alQuery + ['export' => 'csv'])) . '" title="Export CSV: download the filtered entries (the export is recorded in the audit log)" aria-label="Export CSV">' . hz_admin_icon('download') . '</a></div></form>';
+    echo '<div class="hz-adm-btns"><button type="submit" class="btn-sm" data-hz-apply>Apply</button><a class="icon-action-btn" href="' . e(route_url('audit-log')) . '" title="Reset filters" aria-label="Reset filters">' . hz_admin_icon('reset') . '</a><a class="icon-action-btn" id="auditExportCsv" href="' . e(route_url('audit-log', $alQuery + ['export' => 'csv'])) . '" title="Export CSV: download the filtered entries (the export is recorded in the audit log)" aria-label="Export CSV">' . hz_admin_icon('download') . '</a></div></form>';
     $alFirst = $alTotal ? (($alPage - 1) * $alPer + 1) : 0;
     $alLast = min($alTotal, $alPage * $alPer);
     echo '<p class="muted small" id="auditCount" style="margin:0 0 8px">Showing ' . $alFirst . '–' . $alLast . ' of ' . $alTotal . ' entr' . ($alTotal === 1 ? 'y' : 'ies') . ($alQuery ? ' (filtered)' : '') . '.</p>';
@@ -17737,7 +17749,7 @@ JS;
         foreach ($visibleRoles as $vr) {
             echo '<option value="'.e($vr).'"'.($filterRole===$vr?' selected':'').'>'.e(role_display_label($vr)).'</option>';
         }
-        echo '</select></div><div class="table-actions"><button type="submit" class="btn-sm">Apply Filter</button><a class="btn secondary btn-sm" href="'.e(route_url('team-matrix')).'">Reset</a></div></form>';
+        echo '</select></div><div class="table-actions"><button type="submit" class="btn-sm" data-hz-apply>Apply Filter</button><a class="btn secondary btn-sm" href="'.e(route_url('team-matrix')).'">Reset</a></div></form>';
 
         echo '<style>#teamMatrixTable th{white-space:normal;min-width:64px;vertical-align:bottom}</style><div style="overflow-x:auto;max-width:100%"><table id="teamMatrixTable"><tr><th>Team Member</th><th>Role</th><th>Organization</th><th>JDs / Assigned</th><th>Resumes</th><th>Invitations</th><th>Submissions</th><th>Onboarded</th><th>Onboard Rate</th><th>Avg Score</th></tr>';
         foreach ($teamRows as $tr) {
@@ -17833,7 +17845,7 @@ JS;
         }
         echo '</select></div>';
         echo '<div><label for="dirStatusSelect">Status</label><select id="dirStatusSelect" name="status" style="margin-bottom:0"><option value="all">All Statuses</option><option value="active"'.($statusFilter==='active'?' selected':'').'>Active</option><option value="inactive"'.($statusFilter==='inactive'?' selected':'').'>Inactive</option></select></div>';
-        echo '<div class="table-actions"><button type="submit" name="dir_cmd" value="apply" class="btn-sm">Apply Filters</button><button type="submit" name="dir_cmd" value="reset" class="secondary btn-sm">Reset</button></div>';
+        echo '<div class="table-actions"><button type="submit" name="dir_cmd" value="apply" class="btn-sm" data-hz-apply>Apply Filters</button><button type="submit" name="dir_cmd" value="reset" class="secondary btn-sm">Reset</button></div>';
         // Role tabs: one per visible role, with how many members match the search and status filters.
         $dirTabBase = array_values(array_filter($allMembers, static function(array $m) use ($qFilter, $statusFilter): bool {
             if ($statusFilter === 'active' && empty($m['is_active'])) return false;
@@ -17853,7 +17865,7 @@ JS;
         if (!$rows) {
             echo '<div class="panel"><p class="muted" style="margin:0">No team members match the current filters.</p></div>';
         } else {
-            echo '<div class="dir-view-row" style="display:flex;justify-content:flex-end;align-items:center;margin:0 0 12px"><div class="hz-view-toggle" role="group" aria-label="Directory view"><button type="button" data-dir-view="cards" aria-pressed="true"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><rect x="1" y="1" width="6" height="6" rx="1.5"/><rect x="9" y="1" width="6" height="6" rx="1.5"/><rect x="1" y="9" width="6" height="6" rx="1.5"/><rect x="9" y="9" width="6" height="6" rx="1.5"/></svg>Cards</button><button type="button" data-dir-view="list" aria-pressed="false"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><rect x="1" y="2" width="14" height="2.5" rx="1"/><rect x="1" y="6.75" width="14" height="2.5" rx="1"/><rect x="1" y="11.5" width="14" height="2.5" rx="1"/></svg>List</button></div></div>';
+            echo '<div class="dir-view-row" style="display:flex;justify-content:flex-end;align-items:center;margin:-10px 0 6px"><div class="hz-view-toggle" role="group" aria-label="Directory view"><button type="button" data-dir-view="cards" aria-pressed="true" aria-label="Card view" title="Card view"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><rect x="1" y="1" width="6" height="6" rx="1.5"/><rect x="9" y="1" width="6" height="6" rx="1.5"/><rect x="1" y="9" width="6" height="6" rx="1.5"/><rect x="9" y="9" width="6" height="6" rx="1.5"/></svg></button><button type="button" data-dir-view="list" aria-pressed="false" aria-label="List view" title="List view"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true" fill="currentColor"><rect x="1" y="2" width="14" height="2.5" rx="1"/><rect x="1" y="6.75" width="14" height="2.5" rx="1"/><rect x="1" y="11.5" width="14" height="2.5" rx="1"/></svg></button></div></div>';
             echo '<div id="recruitersCardsGrid" class="dir-cards-grid">';
             foreach ($rows as $row) {
                 $dispName = trim((string)($row['full_name'] ?: $row['email']));
@@ -17903,8 +17915,8 @@ JS;
             . '.dir-row{--dir-accent:#7659d9}.dir-row.dir-card--hr{--dir-accent:#0f8f82}.dir-row.dir-card--recruiter{--dir-accent:#2f6fde}.dir-row.is-inactive{--dir-accent:#a8a3b8}'
             . '.dir-row .dir-avatar{background:var(--dir-accent)!important;color:#fff!important}.dir-row .dir-role-badge{background:color-mix(in srgb,var(--dir-accent) 12%,#fff)!important;color:var(--dir-accent)!important;font-weight:700}'
             . '.dir-avatar--sm{width:36px!important;height:36px!important;font-size:13px}.dir-list-table td.num{text-align:center}.dir-list-table th{white-space:nowrap}.dir-list-table th,.dir-list-table td{padding:10px 10px!important}.dir-list-table td:first-child>div{min-width:200px!important}'
-            . '.hz-view-toggle{display:inline-flex;gap:2px;border:1px solid #d9d3f0;border-radius:999px;padding:3px;background:#fff}'
-            . '.hz-view-toggle button{min-height:32px;padding:0 14px;border:0!important;border-radius:999px!important;background:transparent!important;color:#4b3f72!important;box-shadow:none!important;font-weight:600;display:inline-flex;align-items:center;gap:6px;cursor:pointer}'
+            . '.hz-view-toggle{display:inline-flex;gap:0;border:1px solid #d9d3f0;border-radius:999px;padding:2px;background:#fff}'
+            . '.hz-view-toggle button{height:28px!important;min-height:28px!important;min-width:32px!important;width:32px;padding:0!important;justify-content:center;border:0!important;border-radius:999px!important;background:transparent!important;color:#4b3f72!important;box-shadow:none!important;font-weight:600;display:inline-flex;align-items:center;gap:6px;cursor:pointer}'
             . '.hz-view-toggle button[aria-pressed="true"]{background:var(--hz-primary,#5b3fd1)!important;color:#fff!important}.hz-view-toggle button:focus-visible{outline:2px solid #3b2a85;outline-offset:2px}</style>';
         echo '<script>(function(){var g=document.getElementById("recruitersCardsGrid"),l=document.getElementById("recruitersListView"),bs=[].slice.call(document.querySelectorAll("[data-dir-view]"));function set(v,save){if(v!=="list")v="cards";if(g)g.style.display=v==="cards"?"":"none";if(l)l.style.display=v==="list"?"":"none";bs.forEach(function(b){b.setAttribute("aria-pressed",b.getAttribute("data-dir-view")===v?"true":"false");});if(save){try{sessionStorage.setItem("hz_dir_view",v);}catch(_e){}}}bs.forEach(function(b){b.addEventListener("click",function(){set(b.getAttribute("data-dir-view"),true);});});var v="cards";try{v=sessionStorage.getItem("hz_dir_view")||"cards";}catch(_e){}set(v,false);})();</script>';
         layout_end();
@@ -18040,7 +18052,7 @@ JS;
         }
         echo '</select></div>';
         echo '<div><label for="perfEventType">Activity Type</label><select id="perfEventType" name="event_type" style="margin-bottom:0"><option value="all"'.($eventType==='all'?' selected':'').'>Submissions &amp; Onboarded</option><option value="submissions"'.($eventType==='submissions'?' selected':'').'>Submissions Only</option><option value="onboarded"'.($eventType==='onboarded'?' selected':'').'>Onboarded Only</option></select></div>';
-        echo '<div class="table-actions"><button type="submit" name="perf_cmd" value="apply" class="btn-sm">Apply</button><button type="submit" name="perf_cmd" value="reset" class="secondary btn-sm">Reset</button></div>';
+        echo '<div class="table-actions"><button type="submit" name="perf_cmd" value="apply" class="btn-sm" data-hz-apply>Apply</button><button type="submit" name="perf_cmd" value="reset" class="secondary btn-sm">Reset</button></div>';
         echo '</form></div>';
 
         echo '<div class="stats" style="margin-bottom:18px">';
