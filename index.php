@@ -2576,7 +2576,8 @@ function hz_admin_page_css(): string {
         . '.hz-adm{display:flex;flex-direction:column;gap:22px;min-width:0}'
         . '.hz-adm .hz-adm-form{display:flex;flex-wrap:wrap;gap:12px;align-items:flex-end}'
         . '.hz-adm .hz-adm-form>label{flex:1 1 160px;margin:0!important}'
-        . '.hz-adm #auditFilterForm>label{flex:1 1 130px;min-width:0}' // FIX14b: the six filters and the buttons share one line on a desktop screen
+        . '.hz-adm #auditFilterForm>label{flex:1 1 112px;min-width:0}'
+        . '@media (max-width:1180px){.hz-adm #auditFilterForm>label{flex-basis:86px}}' // FIX14b: the six filters and the buttons share one line on a desktop screen
         . '.hz-adm .hz-adm-form input:not([type=checkbox]),.hz-adm .hz-adm-form select{margin:4px 0 0!important;height:40px;min-height:40px}'
         . '.hz-adm .hz-adm-form .hz-adm-check{flex:0 0 auto;display:flex!important;gap:8px;align-items:center;height:40px;margin:0!important;white-space:nowrap}'
         . '.hz-adm .hz-adm-form .hz-adm-check input{width:auto;height:auto;min-height:0;margin:0!important}'
@@ -3181,8 +3182,8 @@ function fixf_report_closed_note(array $row): string {
     if (in_array($dec, ['rejected', 'offer_declined'], true)) {
         $why = trim((string)($row['closed_reason'] ?? ''));
         $notes = trim((string)($row['onboarding_notes'] ?? ''));
-        if ($dec === 'rejected' && $notes !== '' && str_starts_with($why, 'Rejected by Account Manager')) {
-            $why = 'Rejected by Account Manager: ' . $notes;
+        if ($dec === 'rejected' && $notes !== '' && preg_match('/^Rejected by (Account Manager|Admin)/', $why, $rjBy)) {
+            $why = 'Rejected by ' . $rjBy[1] . ': ' . $notes;
         }
         $when = !empty($row['closed_at']) ? ' (' . date('d M Y', strtotime((string)$row['closed_at'])) . ')' : '';
         $out .= '<p style="margin:0 0 10px"><span class="badge" style="background:#fee4e2!important;color:#b91c1c!important">' . ($dec === 'offer_declined' ? 'Offer Declined' : 'Rejected') . '</span> <span class="small">' . e(($why !== '' ? $why : 'Closed') . $when) . '</span></p>';
@@ -7617,7 +7618,7 @@ function render_upload_screening_card_and_modal(PDO $db, int $sourceId, array $g
             'am-eval:Pending' => 'Onboarding Decision Pending',
             'am-eval:Onboarded' => 'Onboarded',
             'am-eval:On Hold' => 'On Hold',
-            'am-eval:Rejected' => 'Rejected by Account Manager',
+            'am-eval:Rejected' => 'Rejected at onboarding decision',
         ];
         $matchStatusMultiHtml = '<style>'
             . '.hz-status-multi{position:relative;flex:1 1 auto;min-width:200px}'
@@ -9419,8 +9420,6 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 $umFlash = ['type' => 'info', 'message' => 'Role unchanged.'];
             } elseif ($newRole === 'admin') {
                 $umFlash['message'] = 'A user cannot be changed to Admin here. Choose Account Manager, Recruiter or HR.';
-            } elseif ($oldRole === 'admin' && (int)$target['is_active'] === 1 && $countActiveAdmins() <= 1) {
-                $umFlash['message'] = 'This is the last active Admin. Make another user an Admin first.';
             } else {
                 db()->prepare('UPDATE users SET role=? WHERE id=?')->execute([$newRole, (int)$target['id']]);
                 record_audit('user_role_changed', 'user', (int)$target['id'], ['from' => $oldRole, 'to' => $newRole]);
@@ -12116,7 +12115,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                                 ->execute([$isOnb, $decLabel, $onbNotes !== '' ? $onbNotes : null, $isOnb, $amId, $decision === 'hold' ? 1 : 0, $decision === 'hold' ? (($resCur['screening_status'] ?? null) ?: null) : null, $decision === 'hold' ? (($resCur['assessment_status'] ?? null) ?: null) : null, $reportId]);
                         }
                         if ($decLabel === 'rejected') {
-                            $fxClosedWhy = 'Rejected by Account Manager' . ($onbNotes !== '' ? ': ' . $onbNotes : '');
+                            $fxClosedWhy = 'Rejected by ' . ((string)(current_user()['role'] ?? '') === 'admin' ? 'Admin' : 'Account Manager') . ($onbNotes !== '' ? ': ' . $onbNotes : ''); // FIX16: names who decided
                             $fxClosedWhy = function_exists('mb_substr') ? mb_substr($fxClosedWhy, 0, 120, 'UTF-8') : substr($fxClosedWhy, 0, 120);
                             $pdoDec->prepare("UPDATE candidate_evaluation_reports SET closed_reason=?, closed_level=NULL, closed_by_user_id=?, closed_at=NOW(), closed_prev_status=? WHERE id=?")->execute([$fxClosedWhy, $amId, $closedPrev, $reportId]);
                         }
@@ -12192,7 +12191,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     default => '#DC2626',
                 };                $candDisplay = trim((string)($repRow['candidate_name'] ?? '')) ?: 'Candidate';
                 $roleDisplay = trim((string)($repRow['role_or_topic'] ?? '')) ?: 'Job Role';
-                $amActorName = trim((string)(current_user()['full_name'] ?? '')) ?: 'Account Manager';
+                $amActorName = trim((string)(current_user()['full_name'] ?? '')) ?: ((string)(current_user()['role'] ?? '') === 'admin' ? 'Admin' : 'Account Manager');
                 $recpStmt = db()->prepare("SELECT DISTINCT u.id, u.email, u.full_name, u.role
                     FROM candidate_evaluation_reports r
                     JOIN assessment_generations a ON a.id=r.assessment_generation_id
