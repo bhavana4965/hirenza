@@ -4150,6 +4150,24 @@ function render_report_interviews_section(PDO $db, int $reportId): string {
     return $html . '</table></div>';
 }
 function ensure_fix_n_schema(PDO $db): void {}
+function ensure_json_check_schema(PDO $db): void {
+    // FIX17 (2026_12_json_check_v1): audit_log.details must be valid JSON or NULL, like the other JSON columns.
+    // Skipped (and retried on a later request) while any stored row is not valid JSON.
+    try {
+        $done = $db->prepare('SELECT 1 FROM schema_migrations WHERE version=?');
+        $done->execute(['2026_12_json_check_v1']);
+        if ($done->fetchColumn()) return;
+        $has = $db->query("SELECT COUNT(*) FROM information_schema.CHECK_CONSTRAINTS WHERE CONSTRAINT_SCHEMA=DATABASE() AND TABLE_NAME='audit_log' AND CONSTRAINT_NAME='chk_audit_details_json'")->fetchColumn();
+        if (!(int)$has) {
+            $bad = (int)$db->query('SELECT COUNT(*) FROM audit_log WHERE details IS NOT NULL AND JSON_VALID(details)=0')->fetchColumn();
+            if ($bad > 0) { error_log("Hirenza json_check migration skipped: {$bad} audit_log rows with invalid JSON"); return; }
+            $db->exec('ALTER TABLE audit_log ADD CONSTRAINT chk_audit_details_json CHECK (details IS NULL OR JSON_VALID(details))');
+        }
+        $db->prepare('INSERT IGNORE INTO schema_migrations (version) VALUES (?)')->execute(['2026_12_json_check_v1']);
+    } catch (Throwable $e) {
+        error_log('Hirenza json_check migration failed: ' . $e->getMessage());
+    }
+}
 function ensure_fix_o_schema(PDO $db): void {
     // Group O (2026_12_fix_o_v1): FILE-13 SHA-256 of the uploaded JD file, used to warn about a duplicate open job.
     // NULL for pasted JDs and for older jobs (filled in when a duplicate check first reads their stored file).
@@ -5685,6 +5703,7 @@ function ensure_jd_assignment_schema(PDO $db): void {
     ensure_fix_m_schema($db);
     ensure_fix_n_schema($db);
     ensure_fix_o_schema($db);
+    ensure_json_check_schema($db);
 }
 
 /* ---------- Client interview workflow (L1 / L2 / L3) ---------- */
@@ -5812,6 +5831,28 @@ function interview_onboard_block_reason(array $levels, ?string $offer): string {
         return 'L3 is Selected. Record Offer Accepted before onboarding.';
     }
     return '';
+}
+
+/** FIX17: for a reopened candidate, where the interview process resumes (shown under the progress chips). */
+function hz_reopen_next_step(array $levels, ?string $offer): string {
+    $msg = '';
+    foreach (['L1', 'L2'] as $lv) {
+        $st = trim((string)($levels[$lv]['status'] ?? ''));
+        if (interview_level_passed($st)) continue;
+        $msg = ($st === '' || strcasecmp($st, 'Cancelled') === 0) ? "Resume at {$lv}: schedule the {$lv} interview." : "Resume at {$lv}: record the {$lv} result (now {$st}).";
+        break;
+    }
+    if ($msg === '') {
+        $l3 = trim((string)($levels['L3']['status'] ?? ''));
+        if ($l3 !== '' && !interview_level_passed($l3)) {
+            $msg = strcasecmp($l3, 'Cancelled') === 0 ? 'Resume at L3: schedule the L3 interview.' : "Resume at L3: record the L3 result (now {$l3}).";
+        } elseif ($l3 !== '' && strcasecmp(trim((string)$offer), 'Offer Accepted') !== 0) {
+            $msg = 'Resume at the offer: record the offer outcome.';
+        } else {
+            $msg = 'All interview steps are done: Mark Onboarded is available.';
+        }
+    }
+    return '<div class="small hz-reopen-next" style="margin-top:4px;color:#1d4ed8"><strong>Next:</strong> ' . e($msg) . '</div>';
 }
 
 function interview_onboard_allowed(array $levels, ?string $offer): bool {
@@ -16500,7 +16541,7 @@ JS;
                 .($ivNeeded ? '<button type="button" class="icon-action-btn" title="Schedule Interview" aria-label="Schedule Interview" onclick="openInterviewModal('.$rid.')">'.$ivIcon.'</button>' : '')
                 .($canOnb ? '<button type="submit" name="decision" value="onboard" class="icon-action-btn" title="Mark Onboarded" aria-label="Mark Onboarded">'.$execRepIcons['onboard'].'</button>' : '')
                 .($isHold ? '<button type="submit" name="decision" value="resume" class="icon-action-btn" title="Resume (remove hold)" aria-label="Resume (remove hold)">'.$execRepIcons['reopen_role'].'</button>' : '<button type="submit" name="decision" value="hold" class="icon-action-btn" title="Hold" aria-label="Hold">'.$execRepIcons['hold'].'</button>')
-                .'<button type="submit" name="decision" value="reject" class="icon-action-btn icon-danger" title="Reject" aria-label="Reject">'.$execRepIcons['close_role'].'</button></form>'.$holdSince.fixf_reopen_note($row);
+                .'<button type="submit" name="decision" value="reject" class="icon-action-btn icon-danger" title="Reject" aria-label="Reject">'.$execRepIcons['close_role'].'</button></form>'.$holdSince.fixf_reopen_note($row).(($ivNeeded && !empty($row['reopened_at'])) ? hz_reopen_next_step($lvls, $row['offer_status'] ?? '') : '');
         };
         $admFeedback = function (array $row) use ($execRepIcons): string {
             if (empty($row['is_onboarded']) && strtolower(trim((string)($row['onboarding_decision'] ?? ''))) !== 'onboarded') return '';
@@ -16556,6 +16597,7 @@ JS;
             $ivLevels = $ivByReport[$repIdRow] ?? [];
             $ivProgress = ($isAmViewer && $ivNeeded && !$isOnbRep && ($ivLevels || $isSelRow)) ? render_interview_progress($ivLevels, $row['offer_status'] ?? '') : '';
             $ivProgress .= $isAmViewer ? fixf_reopen_note($row, false) : '';
+            $ivProgress .= ($isAmViewer && $ivNeeded && !$isOnbRep && !empty($row['reopened_at']) && !in_array($decRep, ['rejected', 'offer_declined'], true)) ? hz_reopen_next_step($ivLevels, $row['offer_status'] ?? '') : '';
             echo '<tr>';
             if (!$isAmViewer) {
                 echo '<td style="text-align:center"><input type="checkbox" class="report-select-cb" form="markSelectedReportsForm" name="report_ids[]" value="'.$repIdRow.'" aria-label="Select '.e($row['candidate_name'] ?: 'Candidate').'" style="width:auto;margin:0;accent-color:var(--hz-teal);cursor:pointer"></td>';
