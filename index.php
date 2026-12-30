@@ -2560,6 +2560,7 @@ function hz_admin_icon(string $name): string {
         'rename' => '<path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/>',
         'trash' => '<path d="M3 6h18"/><path d="M19 6v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6"/><path d="M8 6V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
         'reset' => '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/>',
+        'unlock' => '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 9.9-1"/>',
         'download' => '<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m7 10 5 5 5-5"/><path d="M12 15V3"/>',
     ];
     return '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">' . ($p[$name] ?? '') . '</svg>';
@@ -4150,6 +4151,123 @@ function render_report_interviews_section(PDO $db, int $reportId): string {
     return $html . '</table></div>';
 }
 function ensure_fix_n_schema(PDO $db): void {}
+/** FIX19 (A5): sign-in lockout settings. */
+const LOGIN_MAX_FAILURES = 5;
+const LOGIN_LOCK_MINUTES = 15;
+
+function ensure_login_lockout_schema(PDO $db): void {
+    // FIX19 (2026_12_login_lockout_v1): failed sign-in count, lock time and password change time on users;
+    // login_throttle counts failures for emails with no active account, so a lock does not reveal which emails exist.
+    try {
+        $done = $db->prepare('SELECT 1 FROM schema_migrations WHERE version=?');
+        $done->execute(['2026_12_login_lockout_v1']);
+        if ($done->fetchColumn()) return;
+        if (!db_has_column($db, 'users', 'failed_login_count')) $db->exec('ALTER TABLE users ADD COLUMN failed_login_count INT NOT NULL DEFAULT 0');
+        if (!db_has_column($db, 'users', 'locked_until')) $db->exec('ALTER TABLE users ADD COLUMN locked_until DATETIME NULL DEFAULT NULL');
+        if (!db_has_column($db, 'users', 'password_changed_at')) $db->exec('ALTER TABLE users ADD COLUMN password_changed_at DATETIME NULL DEFAULT NULL');
+        $db->exec("CREATE TABLE IF NOT EXISTS login_throttle (
+            email_hash CHAR(64) NOT NULL PRIMARY KEY,
+            failed_count INT NOT NULL DEFAULT 0,
+            locked_until DATETIME NULL DEFAULT NULL,
+            updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+            KEY idx_login_throttle_updated (updated_at)
+        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci");
+        $db->prepare('INSERT IGNORE INTO schema_migrations (version) VALUES (?)')->execute(['2026_12_login_lockout_v1']);
+    } catch (Throwable $e) {
+        error_log('Hirenza login_lockout migration failed: ' . $e->getMessage());
+    }
+}
+
+function ensure_client_fk_schema(PDO $db): void {
+    // FIX19 (2026_12_client_fk_v1): jd_uploads.client_id -> clients.id. client_name stays as it is (read by the pages)
+    // during the transition; client_id is filled from it here and set together with it when a job is created.
+    try {
+        $done = $db->prepare('SELECT 1 FROM schema_migrations WHERE version=?');
+        $done->execute(['2026_12_client_fk_v1']);
+        if ($done->fetchColumn()) return;
+        if (!db_has_column($db, 'jd_uploads', 'client_id')) $db->exec('ALTER TABLE jd_uploads ADD COLUMN client_id INT(11) NULL DEFAULT NULL AFTER client_name');
+        $db->exec("UPDATE jd_uploads j JOIN clients c ON c.name = TRIM(j.client_name) SET j.client_id = c.id WHERE j.client_id IS NULL AND TRIM(COALESCE(j.client_name, '')) <> ''");
+        $left = (int)$db->query("SELECT COUNT(*) FROM jd_uploads WHERE client_id IS NULL AND TRIM(COALESCE(client_name, '')) <> ''")->fetchColumn();
+        if ($left > 0) error_log("Hirenza client_fk migration: {$left} job(s) name a client that is not in the client list; client_id left empty");
+        db_ensure_fk($db, 'jd_uploads', 'client_id', 'clients', 'RESTRICT', 'fk_jd_client');
+        $db->prepare('INSERT IGNORE INTO schema_migrations (version) VALUES (?)')->execute(['2026_12_client_fk_v1']);
+    } catch (Throwable $e) {
+        error_log('Hirenza client_fk migration failed: ' . $e->getMessage());
+    }
+}
+
+/** FIX19 (A1): clients.id for a client name (case-insensitive), or null. */
+function client_id_for_name(string $name): ?int {
+    $name = trim($name);
+    if ($name === '') return null;
+    try {
+        $st = db()->prepare('SELECT id FROM clients WHERE name=? LIMIT 1');
+        $st->execute([$name]);
+        $id = $st->fetchColumn();
+        return $id !== false ? (int)$id : null;
+    } catch (Throwable $e) {
+        return null;
+    }
+}
+
+/** FIX19 (A5): message shown while an account (or an email with no account) is locked. */
+function login_locked_message(int $secondsLeft): string {
+    $min = max(1, (int)ceil($secondsLeft / 60));
+    return 'Too many failed sign-in attempts. Sign-in is locked for ' . $min . ' more minute' . ($min === 1 ? '' : 's') . '. Try again later, use Forgot password, or ask an Admin to unlock your account.';
+}
+
+/** FIX19 (A5): seconds left on a lock, for a user row or (no active account) for the email. */
+function login_lock_seconds(PDO $db, ?array $user, string $email): int {
+    try {
+        if ($user) {
+            $st = $db->prepare('SELECT GREATEST(0, TIMESTAMPDIFF(SECOND, NOW(), locked_until)) FROM users WHERE id=? AND locked_until IS NOT NULL');
+            $st->execute([(int)$user['id']]);
+        } else {
+            $st = $db->prepare('SELECT GREATEST(0, TIMESTAMPDIFF(SECOND, NOW(), locked_until)) FROM login_throttle WHERE email_hash=? AND locked_until IS NOT NULL');
+            $st->execute([hash('sha256', $email)]);
+        }
+        return (int)$st->fetchColumn();
+    } catch (Throwable $e) {
+        return 0;
+    }
+}
+
+/** FIX19 (A5): counts a failed sign-in; returns true when this failure locked the account (or email). */
+function login_record_failure(PDO $db, ?array $user, string $email): bool {
+    try {
+        if ($user) {
+            $uid = (int)$user['id'];
+            $db->prepare('UPDATE users SET failed_login_count = failed_login_count + 1 WHERE id=?')->execute([$uid]);
+            $st = $db->prepare('SELECT failed_login_count FROM users WHERE id=?');
+            $st->execute([$uid]);
+            if ((int)$st->fetchColumn() < LOGIN_MAX_FAILURES) return false;
+            $db->prepare('UPDATE users SET failed_login_count=0, locked_until = NOW() + INTERVAL ' . (int)LOGIN_LOCK_MINUTES . ' MINUTE WHERE id=?')->execute([$uid]);
+            record_audit('login_locked', 'user', $uid, ['failed_attempts' => LOGIN_MAX_FAILURES, 'minutes' => LOGIN_LOCK_MINUTES]);
+            return true;
+        }
+        $h = hash('sha256', $email);
+        $db->exec('DELETE FROM login_throttle WHERE updated_at < NOW() - INTERVAL 1 DAY');
+        $db->prepare('INSERT INTO login_throttle (email_hash, failed_count) VALUES (?, 1) ON DUPLICATE KEY UPDATE failed_count = failed_count + 1')->execute([$h]);
+        $st = $db->prepare('SELECT failed_count FROM login_throttle WHERE email_hash=?');
+        $st->execute([$h]);
+        if ((int)$st->fetchColumn() < LOGIN_MAX_FAILURES) return false;
+        $db->prepare('UPDATE login_throttle SET failed_count=0, locked_until = NOW() + INTERVAL ' . (int)LOGIN_LOCK_MINUTES . ' MINUTE WHERE email_hash=?')->execute([$h]);
+        return true;
+    } catch (Throwable $e) {
+        error_log('Hirenza login lockout: ' . $e->getMessage());
+        return false;
+    }
+}
+
+/** FIX19 (A5): after a password is set (by the user, a reset or an Admin): record the time and clear any lock. */
+function user_password_changed(PDO $db, int $uid): void {
+    try {
+        $db->prepare('UPDATE users SET password_changed_at=NOW(), failed_login_count=0, locked_until=NULL WHERE id=?')->execute([$uid]);
+    } catch (Throwable $e) {
+        error_log('Hirenza password_changed_at: ' . $e->getMessage());
+    }
+}
+
 function ensure_json_check_schema(PDO $db): void {
     // FIX17 (2026_12_json_check_v1): audit_log.details must be valid JSON or NULL, like the other JSON columns.
     // Skipped (and retried on a later request) while any stored row is not valid JSON.
@@ -4706,9 +4824,18 @@ function hz_paged_table(string $html, string $key, int $perPage = 50, ?array $de
             if (isset($filters[(int)$fn])) $fsel[$filters[(int)$fn]['idx']] = array_map('strval', (array)$fv);
         }
     }
+    // FIX19b: no search box configured -> search only the Candidate / Name / Team Member column, if the table has one.
+    $nameIdx = -1;
+    if (($cfg['search'] ?? 'Search...') === false && ($cfg['nameSearch'] ?? true) !== false) {
+        $nameWant = is_string($cfg['nameSearch'] ?? null) ? [strtolower(trim((string)$cfg['nameSearch']))] : ['candidate', 'candidate name', 'name', 'full name', 'team member'];
+        foreach ($headers as $i => $h) { if (in_array(strtolower(trim($h)), $nameWant, true)) { $nameIdx = $i; break; } }
+    }
     $keep = [];
     foreach ($data as $ri => $rh) {
-        if ($q !== '' && mb_stripos(hz_html_text($rh), $q) === false) continue;
+        if ($q !== '' && $nameIdx >= 0) {
+            $nameCell = $cellsOf($ri)[$nameIdx] ?? null;
+            if (mb_stripos($nameCell ? hz_html_text($nameCell[2]) : '', $q) === false) continue;
+        } elseif ($q !== '' && mb_stripos(hz_html_text($rh), $q) === false) continue;
         foreach ($filters as $f) {
             $sel = array_map('strval', (array)($fsel[$f['idx']] ?? []));
             if ($sel && !array_intersect($f['rows'][$ri], $sel)) continue 2;
@@ -4746,6 +4873,9 @@ function hz_paged_table(string $html, string $key, int $perPage = 50, ?array $de
     if (($cfg['search'] ?? 'Search...') !== false) {
         $ph = is_string($cfg['search'] ?? null) ? (string)$cfg['search'] : 'Search...';
         $tb .= '<input type="search" name="' . e($key . '_q') . '" value="' . e($q) . '" class="hz-tf-search" placeholder="' . e($ph) . '" aria-label="' . e($ph) . '">';
+    } elseif ($nameIdx >= 0) {
+        $ph = 'Search ' . strtolower($headers[$nameIdx]) . '...';
+        $tb .= '<input type="search" name="' . e($key . '_q') . '" value="' . e($q) . '" class="hz-tf-search hz-tf-name" placeholder="' . e($ph) . '" aria-label="' . e($ph) . '">';
     }
     foreach ($filters as $f) {
         $sel = array_map('strval', (array)($fsel[$f['idx']] ?? []));
@@ -4756,7 +4886,7 @@ function hz_paged_table(string $html, string $key, int $perPage = 50, ?array $de
         }
         $tb .= '</div></details>';
     }
-    $tb .= '<button type="submit" class="secondary btn-sm hz-srv-go">' . ((($cfg['search'] ?? 'Search...') !== false) ? 'Search' : 'Apply') . '</button><div class="hz-tf-right"><span class="hz-tf-count">' . ($hasFilter ? 'Showing ' . number_format($total) . ' of ' . number_format(count($data)) : number_format(count($data)) . ' record' . (count($data) === 1 ? '' : 's')) . '</span>';
+    $tb .= '<button type="submit" class="secondary btn-sm hz-srv-go">' . ((($cfg['search'] ?? 'Search...') !== false || $nameIdx >= 0) ? 'Search' : 'Apply') . '</button><div class="hz-tf-right"><span class="hz-tf-count">' . ($hasFilter ? 'Showing ' . number_format($total) . ' of ' . number_format(count($data)) : number_format(count($data)) . ' record' . (count($data) === 1 ? '' : 's')) . '</span>';
     if ($hasFilter) $tb .= '<a class="hz-tf-clear" href="' . e(hz_list_url([$key . '_q' => null, $key . '_f' => null, $key . '_p' => null]) . '#' . $anchorId) . '">Clear filters</a>';
     $tb .= hz_csv_button($key) . '</div></form>';
     $pager = hz_render_pager($key . '_p', $page, $pages, $total, $perPage, '#' . $anchorId);
@@ -5716,6 +5846,8 @@ function ensure_jd_assignment_schema(PDO $db): void {
     ensure_fix_n_schema($db);
     ensure_fix_o_schema($db);
     ensure_json_check_schema($db);
+    ensure_login_lockout_schema($db);
+    ensure_client_fk_schema($db);
 }
 
 /* ---------- Client interview workflow (L1 / L2 / L3) ---------- */
@@ -9334,13 +9466,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 if ($clientNameToSave === '') {
                     $clientNameToSave = ensure_client_master(jd_default_client_name()) ?: jd_default_client_name();
                 }
-                $stmt = db()->prepare('INSERT INTO jd_uploads (user_id,organization_name,filename,jd_file_path,role_or_topic,client_name,extracted_text,priority,time_limit,job_type,budget,vacancies) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)');
+                $fxJdClientId = db_has_column(db(), 'jd_uploads', 'client_id'); // FIX19 (A1)
+                $stmt = db()->prepare('INSERT INTO jd_uploads (user_id,organization_name,filename,jd_file_path,role_or_topic,client_name,' . ($fxJdClientId ? 'client_id,' : '') . 'extracted_text,priority,time_limit,job_type,budget,vacancies) VALUES (?,?,?,?,?,?,' . ($fxJdClientId ? '?,' : '') . '?,?,?,?,?,?)');
+                $fxJdClientVal = $fxJdClientId ? [client_id_for_name($clientNameToSave)] : [];
                 $refUpdStmt = db()->prepare('UPDATE jd_uploads SET job_ref_code=? WHERE id=?');
                 $scrStmt = db()->prepare('INSERT INTO jd_screening_questions (source_material_id,question_key,question_label,is_generated,is_custom,sort_order) VALUES (?,?,?,?,?,?) ON DUPLICATE KEY UPDATE question_label=VALUES(question_label), is_generated=VALUES(is_generated), is_custom=VALUES(is_custom), sort_order=VALUES(sort_order)');
                 $tplLookup = db()->prepare('SELECT role_title, dimensions FROM role_templates WHERE LOWER(role_title)=LOWER(?) ORDER BY is_system DESC LIMIT 1');
                 $mxInsert = db()->prepare('INSERT INTO skill_matrices (user_id,source_material_id,role_title,dimensions) VALUES (?,?,?,?)');
                 foreach ($itemsToSave as $item) {
-                    $stmt->execute([$jdOwnerUid, current_user()['organization_name'], $item['filename'], $item['jd_file_path'], $item['role'], $clientNameToSave, $item['text'], $priority, $timeLimit, $jobType, ($budget !== '' ? $budget : null), $vacancies]);
+                    $stmt->execute(array_merge([$jdOwnerUid, current_user()['organization_name'], $item['filename'], $item['jd_file_path'], $item['role'], $clientNameToSave], $fxJdClientVal, [$item['text'], $priority, $timeLimit, $jobType, ($budget !== '' ? $budget : null), $vacancies]));
                     $newId = (int)db()->lastInsertId();
                     $refCode = format_job_ref_code($item['role'], $newId);
                     $refUpdStmt->execute([$refCode, $newId]);
@@ -9406,7 +9540,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             // The submit failed validation: free the token so the corrected form can be sent again.
             db()->prepare('DELETE FROM form_submissions WHERE token=? AND result_id IS NULL')->execute([$fxFormToken]);
         }
-    } elseif (in_array($postAction, ['admin-user-create', 'admin-user-role', 'admin-user-active', 'admin-user-reset-password'], true)) {
+    } elseif (in_array($postAction, ['admin-user-create', 'admin-user-role', 'admin-user-active', 'admin-user-reset-password', 'admin-user-unlock'], true)) {
         require_admin_operations();
         $meId = (int)current_user()['id'];
         $umFlash = ['type' => 'error', 'message' => 'Invalid request.'];
@@ -9489,12 +9623,18 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 bump_session_version(db(), (int)$target['id']);
                 $umFlash = ['type' => 'success', 'message' => ((string)$target['full_name'] ?: 'User') . ($makeActive ? ' activated.' : ' deactivated. They are signed out on their next request; their past work is kept.')];
             }
+        } elseif ($postAction === 'admin-user-unlock') {
+            // FIX19 (A5): end a sign-in lock early.
+            db()->prepare('UPDATE users SET failed_login_count=0, locked_until=NULL WHERE id=?')->execute([(int)$target['id']]);
+            record_audit('user_unlocked', 'user', (int)$target['id']);
+            $umFlash = ['type' => 'success', 'message' => ((string)$target['full_name'] ?: 'User') . ' is unlocked and can sign in again.'];
         } elseif ($postAction === 'admin-user-reset-password') {
             if ((int)$target['is_active'] !== 1) {
                 $umFlash['message'] = 'Activate the user before resetting the password.';
             } else {
                 $temp = generate_temp_password();
                 db()->prepare('UPDATE users SET hashed_password=?, must_reset_password=1 WHERE id=?')->execute([password_hash($temp, PASSWORD_BCRYPT), (int)$target['id']]);
+                user_password_changed(db(), (int)$target['id']);
                 record_audit('user_password_reset', 'user', (int)$target['id']);
                 $newSv = bump_session_version(db(), (int)$target['id']);
                 if ((int)$target['id'] === $meId) {
@@ -9942,8 +10082,12 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $password = (string)($_POST['password'] ?? '');
         $stmt = db()->prepare('SELECT * FROM users WHERE LOWER(email) = ? AND is_active = 1 LIMIT 1');
         $stmt->execute([$email]);
-        $user = $stmt->fetch();
-        if ($user && password_verify($password, $user['hashed_password'])) {
+        $user = $stmt->fetch() ?: null;
+        $lockSecs = login_lock_seconds(db(), $user, $email); // FIX19 (A5)
+        if ($lockSecs > 0) {
+            $flash = ['type' => 'error', 'message' => login_locked_message($lockSecs)];
+        } elseif ($user && password_verify($password, $user['hashed_password'])) {
+            try { db()->prepare('UPDATE users SET failed_login_count=0, locked_until=NULL WHERE id=?')->execute([(int)$user['id']]); } catch (Throwable $ignored) {}
             // CONC-11: new session id and CSRF token at sign-in (no session fixation).
             session_regenerate_id(true);
             unset($_SESSION['csrf']);
@@ -9963,8 +10107,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             }
             header('Location: ' . route_url($target));
             exit;
+        } elseif (login_record_failure(db(), $user, $email)) {
+            $flash = ['type' => 'error', 'message' => login_locked_message(LOGIN_LOCK_MINUTES * 60)];
+        } else {
+            $flash = ['type' => 'error', 'message' => 'Invalid email or password.'];
         }
-        $flash = ['type' => 'error', 'message' => 'Invalid email or password.'];
     } elseif ($postAction === 'register') {
         $email = strtolower(trim((string)($_POST['email'] ?? '')));
         $name = trim((string)($_POST['full_name'] ?? ''));
@@ -10053,6 +10200,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         } else {
             $update = db()->prepare('UPDATE users SET hashed_password = ?, must_reset_password = 0 WHERE id = ?');
             $update->execute([password_hash($newPw, PASSWORD_BCRYPT), current_user()['id']]);
+            user_password_changed(db(), (int)current_user()['id']);
             $flash = ['type' => 'success', 'message' => 'Password changed successfully.'];
             record_audit('password_changed', 'user', (int)current_user()['id']);
             // CONC-11/CONC-12: other sessions end; this one stays signed in with a new id, CSRF token and version.
@@ -10170,6 +10318,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             } else {
                 $update = db()->prepare('UPDATE users SET hashed_password=?, must_reset_password=0 WHERE id=?');
                 $update->execute([password_hash($newPassword, PASSWORD_BCRYPT), (int)$resetState['user_id']]);
+                user_password_changed(db(), (int)$resetState['user_id']);
                 bump_session_version(db(), (int)$resetState['user_id']);
                 session_regenerate_id(true);
                 $_SESSION['pw_reset_success'] = (string)$resetState['email'];
@@ -11698,6 +11847,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     if ((string)$cuStmt->fetchColumn() === '1') {
                         $resendTempPw = generate_temp_password();
                         db()->prepare('UPDATE users SET hashed_password=?, must_reset_password=1 WHERE id=?')->execute([password_hash($resendTempPw, PASSWORD_DEFAULT), (int)$invite['candidate_user_id']]);
+                        user_password_changed(db(), (int)$invite['candidate_user_id']);
                         bump_session_version(db(), (int)$invite['candidate_user_id']);
                     }
                 }
@@ -16847,7 +16997,7 @@ JS;
     natcasesort($fbJobs);
     $fbJobOpts = '<option value="all">All Job Roles</option>';
     foreach ($fbJobs as $fbJ) $fbJobOpts .= '<option value="' . e($fbJ) . '">' . e($fbJ) . '</option>';
-    echo '<div class="hz-table-wrap"><div class="hz-table-toolbar"><div><select class="hz-input" id="fbJobFilter" aria-label="Filter by job role" onchange="filterOnboardingFeedback()" style="min-width:200px;max-width:320px">' . $fbJobOpts . '</select></div><div class="sp"></div><div><select class="hz-input" id="fbStatusFilter" aria-label="Filter feedback status" onchange="filterOnboardingFeedback()" style="min-width:190px"><option value="all">All Feedback Statuses</option><option value="Awaiting Feedback">Awaiting Feedback</option><option value="Partial Feedback">Partial Feedback</option><option value="Completed">Completed</option><option value="Follow-up Required">Follow-up Required</option></select></div></div>';
+    echo '<div class="hz-table-wrap"><div class="hz-table-toolbar"><div style="flex:1 1 200px;min-width:180px;max-width:300px"><input class="hz-input" id="fbCandSearch" type="search" aria-label="Search candidate" placeholder="Search candidate..." oninput="filterOnboardingFeedback()"></div><div><select class="hz-input" id="fbJobFilter" aria-label="Filter by job role" onchange="filterOnboardingFeedback()" style="min-width:200px;max-width:320px">' . $fbJobOpts . '</select></div><div class="sp"></div><div><select class="hz-input" id="fbStatusFilter" aria-label="Filter feedback status" onchange="filterOnboardingFeedback()" style="min-width:190px"><option value="all">All Feedback Statuses</option><option value="Awaiting Feedback">Awaiting Feedback</option><option value="Partial Feedback">Partial Feedback</option><option value="Completed">Completed</option><option value="Follow-up Required">Follow-up Required</option></select></div></div>';
     echo '<div class="tw"><table id="onboardingFeedbackTable" class="hz-table"><thead><tr><th>Candidate</th><th>Job Role</th><th>Onboarded On</th><th>Client Feedback</th><th>Candidate Feedback</th><th>Overall Status</th><th>Action</th></tr></thead><tbody>';
     if (!$onbRows) {
         echo '<tr><td colspan="7" class="muted">No candidates onboarded yet. Mark a candidate as Onboarded from Evaluation Report to start collecting post-onboarding feedback.</td></tr>';
@@ -16867,7 +17017,7 @@ JS;
             $nextHint = $dMap['has_any_fb']
                 ? ($canAdd ? 'Add next monthly feedback' : 'Monthly feedback: enabled after 1 month' . ($dMap['next_eligible_date'] !== '' ? ' (' . $dMap['next_eligible_date'] . ')' : ''))
                 : 'Monthly feedback: record initial feedback first; next cycle enables after 1 month';
-            echo '<tr class="fb-row" data-status="'.e($dMap['overall_status']).'" data-job="'.e(trim((string)$dMap['role_or_topic'])).'">';
+            echo '<tr class="fb-row" data-status="'.e($dMap['overall_status']).'" data-job="'.e(trim((string)$dMap['role_or_topic'])).'" data-cand="'.e(mb_strtolower(trim((string)$dMap['candidate_name']))).'">';
             echo '<td><strong>'.e($dMap['candidate_name']).'</strong>'.($dMap['candidate_email'] !== '' ? '<br><span class="muted small">'.e($dMap['candidate_email']).'</span>' : '').'</td>';
             echo '<td><strong>'.e($dMap['role_or_topic']).'</strong></td>';
             echo '<td class="small">'.e($dMap['onboarded_at'] ? date('M d, Y', strtotime($dMap['onboarded_at'])) : '—').'</td>';
@@ -16922,12 +17072,14 @@ function quickFilterFeedback(st){
 }
 function filterOnboardingFeedback(){
     var jb=document.getElementById('fbJobFilter');
+    var cq=((document.getElementById('fbCandSearch')||{}).value||'').toLowerCase().trim();
     var job=jb?jb.value:'all';
     var st=document.getElementById('fbStatusFilter').value;
     document.querySelectorAll('.fb-row').forEach(function(tr){
         var okSt=(st==='all'||tr.getAttribute('data-status')===st);
         var okJob=(job==='all'||tr.getAttribute('data-job')===job);
-        tr.style.display=(okSt&&okJob)?'':'none';
+        var okCand=(!cq||(tr.getAttribute('data-cand')||'').indexOf(cq)>=0);
+        tr.style.display=(okSt&&okJob&&okCand)?'':'none';
     });
 }
 function closeTakeFeedbackModal(){closeHzDatePicker();var m=document.getElementById('takeFeedbackModal');if(m)m.classList.remove('open');}
@@ -17134,7 +17286,8 @@ JS;
     echo hz_admin_page_css() . '<div class="hz-adm">';
     $roleLabels = role_master_labels();
     $meId = (int)current_user()['id'];
-    $users = $db->query('SELECT id, email, full_name, organization_name, role, is_active, must_reset_password, last_login_at, created_at FROM users ORDER BY is_active DESC, FIELD(role,\'admin\',\'account_manager\',\'recruiter\',\'hr\',\'candidate\'), full_name')->fetchAll();
+    $umLock = db_has_column($db, 'users', 'locked_until') ? 'GREATEST(0, TIMESTAMPDIFF(SECOND, NOW(), locked_until))' : '0'; // FIX19 (A5)
+    $users = $db->query('SELECT id, email, full_name, organization_name, role, is_active, must_reset_password, last_login_at, created_at, ' . $umLock . ' AS lock_secs, ' . ($umLock === '0' ? 'NULL' : 'locked_until') . ' AS locked_until FROM users ORDER BY is_active DESC, FIELD(role,\'admin\',\'account_manager\',\'recruiter\',\'hr\',\'candidate\'), full_name')->fetchAll();
     $csrf = e(csrf_token());
     $roleOpts = static function (string $sel) use ($roleLabels): string {
         $h = '';
@@ -17166,9 +17319,13 @@ JS;
         } else {
             echo '<form method="post" class="hz-inline" onsubmit="return hzfRoleConfirm(this, ' . e(json_encode((string)($u['full_name'] ?: $u['email']))) . ', ' . e(json_encode($roleLabels[(string)$u['role']] ?? (string)$u['role'])) . ')"><input type="hidden" name="_csrf" value="' . $csrf . '"><input type="hidden" name="_action" value="admin-user-role"><input type="hidden" name="user_id" value="' . $uid . '"><select name="role" style="min-width:150px" aria-label="Role">' . $roleOpts((string)$u['role']) . '</select>' . hz_admin_icon_btn('save', 'Save role') . '</form>';
         }
-        echo '</td><td><span class="badge" style="' . $tone . '">' . e($status) . '</span></td><td>' . e($u['last_login_at'] ? date('d M Y, h:i A', strtotime((string)$u['last_login_at'])) : 'Never') . '</td><td><div class="hz-row-act">';
+        $umLocked = (int)($u['lock_secs'] ?? 0) > 0;
+        echo '</td><td>' . ($umLocked ? '<span class="badge" style="background:#fee4e2!important;color:#b91c1c!important" title="' . e('Locked after ' . LOGIN_MAX_FAILURES . ' failed sign-in attempts. Unlocks by itself at ' . date('h:i A', strtotime((string)$u['locked_until'])) . '.') . '">Locked</span> ' : '') . '<span class="badge" style="' . $tone . '">' . e($status) . '</span></td><td>' . e($u['last_login_at'] ? date('d M Y, h:i A', strtotime((string)$u['last_login_at'])) : 'Never') . '</td><td><div class="hz-row-act">';
         if (!$isMe) {
             echo '<form method="post" style="display:inline;margin:0" data-hz-confirm="' . e(($active ? 'Deactivate ' : 'Activate ') . ((string)$u['full_name'] ?: 'this user') . '?') . '"><input type="hidden" name="_csrf" value="' . $csrf . '"><input type="hidden" name="_action" value="admin-user-active"><input type="hidden" name="user_id" value="' . $uid . '"><input type="hidden" name="active" value="' . ($active ? '0' : '1') . '">' . hz_admin_icon_btn('power', $active ? 'Deactivate' : 'Activate', $active) . '</form>';
+        }
+        if ($umLocked && !$isMe) {
+            echo '<form method="post" style="display:inline;margin:0" data-hz-confirm="' . e('Unlock ' . ((string)$u['full_name'] ?: 'this user') . '? They can sign in again straight away.') . '"><input type="hidden" name="_csrf" value="' . $csrf . '"><input type="hidden" name="_action" value="admin-user-unlock"><input type="hidden" name="user_id" value="' . $uid . '">' . hz_admin_icon_btn('unlock', 'Unlock sign-in') . '</form>';
         }
         if ($active) {
             echo '<form method="post" style="display:inline;margin:0" data-hz-confirm="' . e('Reset the password for ' . ((string)$u['full_name'] ?: 'this user') . '? A temporary password will be emailed (or shown to you once if the email cannot be sent) and their open sessions end.') . '"><input type="hidden" name="_csrf" value="' . $csrf . '"><input type="hidden" name="_action" value="admin-user-reset-password"><input type="hidden" name="user_id" value="' . $uid . '">' . hz_admin_icon_btn('key', 'Reset password') . '</form>';
@@ -17804,13 +17961,9 @@ JS;
         echo '</div>';
 
         ob_start();
-        echo '<div id="teamMatrixPanel" class="panel" style="margin-top:18px" data-hz-tab-start="first" data-hz-tab="Team Matrix" data-hz-tab-count="'.count($teamRows).'"><form method="get" action="'.e(route_url('team-matrix')).'" class="template-toolbar" style="margin-top:0;margin-bottom:14px"><div style="flex:1;min-width:200px"><label>Search Team Member</label><input name="q" value="'.e($searchQ).'" placeholder="Name, email, or organization..." style="margin-bottom:0"></div><div style="min-width:180px"><label>Hierarchy Role</label><select name="role_filter" style="margin-bottom:0"><option value="all">All Visible Roles</option>';
-        foreach ($visibleRoles as $vr) {
-            echo '<option value="'.e($vr).'"'.($filterRole===$vr?' selected':'').'>'.e(role_display_label($vr)).'</option>';
-        }
-        echo '</select></div><div class="table-actions"><button type="submit" class="btn-sm" data-hz-apply>Apply Filter</button><a class="btn secondary btn-sm" href="'.e(route_url('team-matrix')).'">Reset</a></div></form>';
+        echo '<div id="teamMatrixPanel" class="panel" style="margin-top:18px" data-hz-tab-start="first" data-hz-tab="Team Matrix" data-hz-tab-count="'.count($teamRows).'">';
 
-        echo '<style>#teamMatrixTable th{white-space:normal;min-width:64px;vertical-align:bottom}</style><div style="overflow-x:auto;max-width:100%"><table id="teamMatrixTable"><tr><th>Team Member</th><th>Role</th><th>Organization</th><th>JDs / Assigned</th><th>Resumes</th><th>Invitations</th><th>Submissions</th><th>Onboarded</th><th>Onboard Rate</th><th>Avg Score</th></tr>';
+        echo '<style>#teamMatrixTable th{white-space:normal;min-width:64px;vertical-align:bottom}</style><div style="overflow-x:auto;max-width:100%"><table id="teamMatrixTable"'.hz_filter_attr(['search'=>false,'cols'=>[['col'=>'Role','always'=>true],['col'=>'Organization','always'=>true]]]).'><tr><th>Team Member</th><th>Role</th><th>Organization</th><th>JDs / Assigned</th><th>Resumes</th><th>Invitations</th><th>Submissions</th><th>Onboarded</th><th>Onboard Rate</th><th>Avg Score</th></tr>';
         foreach ($teamRows as $tr) {
             $subs = (int)$tr['submission_count'];
             $onb = (int)$tr['onboard_count'];

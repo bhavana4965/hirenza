@@ -46,6 +46,11 @@ $temp = implode('', $chars);
 
 $pdo->prepare('UPDATE users SET hashed_password=?, must_reset_password=1 WHERE id=?')
     ->execute([password_hash($temp, PASSWORD_BCRYPT), (int)$admin['id']]);
+// FIX19 (A5): record the change and clear a sign-in lock. Skipped if the columns do not exist yet.
+try {
+    $pdo->prepare('UPDATE users SET password_changed_at=NOW(), failed_login_count=0, locked_until=NULL WHERE id=?')->execute([(int)$admin['id']]);
+} catch (Throwable $ignored) {
+}
 // End every open session of this Admin (CONC-12). Skipped if the column does not exist yet.
 try {
     $pdo->prepare('UPDATE users SET session_version = session_version + 1 WHERE id=?')->execute([(int)$admin['id']]);

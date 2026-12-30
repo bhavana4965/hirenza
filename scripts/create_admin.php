@@ -53,6 +53,10 @@ $temp = implode('', $chars);
 $pdo->prepare("INSERT INTO users (email, hashed_password, full_name, organization_name, role, must_reset_password, is_active) VALUES (?,?,?,?,'admin',1,1)")
     ->execute([$email, password_hash($temp, PASSWORD_BCRYPT), $name, $org !== '' ? $org : null]);
 $newId = (int)$pdo->lastInsertId();
+try { // FIX19 (A5): password set now. Skipped if the column does not exist yet.
+    $pdo->prepare('UPDATE users SET password_changed_at=NOW() WHERE id=?')->execute([$newId]);
+} catch (Throwable $ignored) {
+}
 try {
     $pdo->prepare("INSERT INTO audit_log (action, entity_type, entity_id, details) VALUES ('admin_created_cli','user',?,?)")
         ->execute([$newId, '{"source":"scripts/create_admin.php"}']);

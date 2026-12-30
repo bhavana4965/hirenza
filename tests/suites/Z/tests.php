@@ -64,26 +64,27 @@ function toolbar_js(array $heads): string {
         . 'var want=' . json_encode($heads) . ';var tb=[].find.call(document.querySelectorAll("table"),function(t){var h=[].map.call(t.querySelectorAll("th"),function(x){return x.textContent.replace(/\s+/g," ").trim();});return want.every(function(w){return h.indexOf(w)!==-1;});});'
         . 'if(!tb)return {found:false};var a=tb.closest(".hz-table-wrap")||(tb.parentElement&&/overflow/.test(tb.parentElement.getAttribute("style")||"")?tb.parentElement:null)||tb;var bar=a.previousElementSibling;'
         . 'if(!bar||!bar.classList.contains("hz-tf-toolbar"))return {found:true,toolbar:false,rows:tb.querySelectorAll("tbody tr,tr").length};'
-        . 'return {found:true,toolbar:true,server:bar.classList.contains("hz-srv-toolbar"),search:!!bar.querySelector(".hz-tf-search"),dd:[].map.call(bar.querySelectorAll(".hz-tf-sum"),function(s){return s.textContent.trim();})};})()';
+        . 'return {found:true,toolbar:true,server:bar.classList.contains("hz-srv-toolbar"),search:!!bar.querySelector(".hz-tf-search"),ph:(bar.querySelector(".hz-tf-search")||{}).placeholder||"",dd:[].map.call(bar.querySelectorAll(".hz-tf-sum"),function(s){return s.textContent.trim();})};})()';
 }
-function check_dd(string $id, string $title, string $sid, string $path, array $heads, array $wantDd): void {
-    t($id, $title, function () use ($sid, $path, $heads, $wantDd) {
+function check_dd(string $id, string $title, string $sid, string $path, array $heads, array $wantDd, ?string $nameSearch = null): void {
+    t($id, $title, function () use ($sid, $path, $heads, $wantDd, $nameSearch) {
         $v = steps($sid, $path, [['viewport' => [1400, 1000]], ['js' => toolbar_js($heads)]])['values'][1];
         if (empty($v['found'])) return [false, 'table not found on ' . $path];
         if (empty($v['toolbar'])) return [false, 'no filter toolbar (rows=' . ($v['rows'] ?? '?') . ')'];
         $missing = array_values(array_filter($wantDd, static fn($w) => !in_array($w, $v['dd'], true)));
-        return [!$v['search'] && !$missing, 'search box=' . yn($v['search']) . ', dropdowns=[' . implode(' | ', $v['dd']) . ']' . ($missing ? ', MISSING ' . implode(', ', $missing) : '') . ($v['server'] ? ' (server-paged)' : '')];
+        $searchOk = $nameSearch === null ? !$v['search'] : $v['ph'] === $nameSearch;
+        return [$searchOk && !$missing, 'search box=' . ($v['search'] ? '"' . $v['ph'] . '"' : 'none') . ', dropdowns=[' . implode(' | ', $v['dd']) . ']' . ($missing ? ', MISSING ' . implode(', ', $missing) : '') . ($v['server'] ? ' (server-paged)' : '')];
     });
 }
 
 /* ------------------------------------------------------------ Z-DD */
-check_dd('Z-DD-1', 'Recent Team Submissions: Job Role and Team Member dropdowns, no search box', $sidA, '/admin-dashboard', ['Candidate', 'Job Role', 'Team Member'], ['All Job Roles', 'All Team Members']);
-check_dd('Z-DD-3', 'Assigned Jobs & Status View: Job Role and Client Name dropdowns, no search box', $sidM, '/dashboard', ['Job Role', 'Client Name', 'Vacancies Filled'], ['All Job Roles', 'All Client Names']);
-check_dd('Z-DD-4', 'Assigned Jobs (Admin): Job Role, Client Name, Account Manager and Status dropdowns, no search box', $sidA, '/opportunities', ['Job Role', 'Client Name', 'Account Manager', 'Recruiters'], ['All Job Roles', 'All Client Names', 'All Account Managers', 'All Statuses']);
-check_dd('Z-DD-5', 'Evaluation Reports (Admin): Job Role, Client, Owner, Owner role and Status dropdowns, no search box', $sidA, '/reports', ['Candidate', 'Job Role', 'Client', 'Owner', 'Owner role'], ['All Job Roles', 'All Clients', 'All Owners', 'All Owner roles', 'All Statuses']);
-check_dd('Z-DD-8', 'Users: Organization dropdown (with Role), no search box', $sidA, '/user-management', ['Name', 'Email', 'Organization'], ['All Organizations', 'All Roles']);
-check_dd('Z-DD-9', 'Clients: Client dropdown, no search box', $sidA, '/client-master', ['Client', 'Client interviews required'], ['All Clients']);
-check_dd('Z-DD-10a', 'Master lists: Value dropdown, no search box', $sidA, '/master-lists', ['Value', 'Status', 'In use'], ['All Values']);
+check_dd('Z-DD-1', 'Recent Team Submissions: Job Role and Team Member dropdowns', $sidA, '/admin-dashboard', ['Candidate', 'Job Role', 'Team Member'], ['All Job Roles', 'All Team Members'], 'Search candidate...');
+check_dd('Z-DD-3', 'Assigned Jobs & Status View: Job Role and Client Name dropdowns', $sidM, '/dashboard', ['Job Role', 'Client Name', 'Vacancies Filled'], ['All Job Roles', 'All Client Names']);
+check_dd('Z-DD-4', 'Assigned Jobs (Admin): Job Role, Client Name, Account Manager and Status dropdowns', $sidA, '/opportunities', ['Job Role', 'Client Name', 'Account Manager', 'Recruiters'], ['All Job Roles', 'All Client Names', 'All Account Managers', 'All Statuses']);
+check_dd('Z-DD-5', 'Evaluation Reports (Admin): Job Role, Client, Owner, Owner role and Status dropdowns', $sidA, '/reports', ['Candidate', 'Job Role', 'Client', 'Owner', 'Owner role'], ['All Job Roles', 'All Clients', 'All Owners', 'All Owner roles', 'All Statuses'], 'Search candidate...');
+check_dd('Z-DD-8', 'Users: Organization dropdown (with Role)', $sidA, '/user-management', ['Name', 'Email', 'Organization'], ['All Organizations', 'All Roles'], 'Search name...');
+check_dd('Z-DD-9', 'Clients: Client dropdown', $sidA, '/client-master', ['Client', 'Client interviews required'], ['All Clients']);
+check_dd('Z-DD-10a', 'Master lists: Value dropdown', $sidA, '/master-lists', ['Value', 'Status', 'In use'], ['All Values']);
 check_dd('Z-DD-10b', 'Master lists (Locations): Value and State / country dropdowns', $sidA, '/master-lists?list=location', ['Value', 'State / country'], ['All Values', 'All State / countries']);
 // Stage one closed and one disqualified candidate (restored below).
 $stRep = $db->query("SELECT r.id, r.onboarding_decision, r.closed_reason, r.closed_by_user_id, r.closed_at FROM candidate_evaluation_reports r JOIN assessment_generations a ON a.id=r.assessment_generation_id JOIN jd_uploads j ON j.id=a.source_material_id ORDER BY r.id DESC LIMIT 1")->fetch() ?: null;
@@ -92,9 +93,9 @@ if ($stRep) $db->prepare("UPDATE candidate_evaluation_reports SET onboarding_dec
 if ($stRes) $db->prepare("UPDATE candidate_resumes SET screening_status='Rejected', disqualified_at=NOW(), disqualified_by=? WHERE id=?")->execute([$admin, $stRes['id']]);
 $hasClosed = (int)$db->query("SELECT COUNT(*) FROM candidate_evaluation_reports WHERE onboarding_decision IN ('rejected','offer_declined')")->fetchColumn();
 $hasDq = (int)$db->query("SELECT COUNT(*) FROM candidate_resumes WHERE screening_status='Rejected' AND disqualified_at IS NOT NULL AND COALESCE(is_deleted_from_match,0)=0")->fetchColumn();
-if ($hasClosed) check_dd('Z-DD-7a', 'Closed Candidates, Rejected & Offer Declined: Job Role, Client and Status dropdowns, no search box', $sidA, '/closed-candidates', ['Candidate', 'Closed by'], ['All Job Roles', 'All Clients', 'All Statuses']);
+if ($hasClosed) check_dd('Z-DD-7a', 'Closed Candidates, Rejected & Offer Declined: Job Role, Client and Status dropdowns', $sidA, '/closed-candidates', ['Candidate', 'Closed by'], ['All Job Roles', 'All Clients', 'All Statuses'], 'Search candidate...');
 else t('Z-DD-7a', 'Closed Candidates, Rejected & Offer Declined filters', fn() => [true, 'skipped: no closed candidates in this QA copy']);
-if ($hasDq) check_dd('Z-DD-7b', 'Closed Candidates, Disqualified: Job Role and Client dropdowns, no search box', $sidA, '/closed-candidates', ['Candidate', 'Disqualified by'], ['All Job Roles', 'All Clients']);
+if ($hasDq) check_dd('Z-DD-7b', 'Closed Candidates, Disqualified: Job Role and Client dropdowns', $sidA, '/closed-candidates', ['Candidate', 'Disqualified by'], ['All Job Roles', 'All Clients'], 'Search candidate...');
 else t('Z-DD-7b', 'Closed Candidates, Disqualified filters', fn() => [true, 'skipped: no disqualified candidates in this QA copy']);
 
 if ($stRep) $db->prepare("UPDATE candidate_evaluation_reports SET onboarding_decision=?, closed_reason=?, closed_by_user_id=?, closed_at=? WHERE id=?")->execute([$stRep['onboarding_decision'], $stRep['closed_reason'], $stRep['closed_by_user_id'], $stRep['closed_at'], $stRep['id']]);
