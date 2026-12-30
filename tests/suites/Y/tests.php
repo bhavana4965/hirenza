@@ -5,7 +5,7 @@
 //   Y-JSON  audit_log.details only accepts valid JSON (check constraint), like the other JSON columns
 //   Y-RESET scripts/reset_transactional_data.sql keeps the audit log by default and records the reset
 //   Y-ARCH  The deprecated Python backend is archived and not reachable from the web
-//   Y-LOC   Screening form: State / City are hidden for a country without states and shown for India
+//   Y-LOC   Screening form: State / City are hidden for a country without states (a temporary QA-only country) and shown for USA and India
 // Changes one QA evaluation report, its interview rows and its client's interview setting, then restores them.
 error_reporting(E_ALL);
 $BASE = rtrim($argv[1] ?? 'http://localhost/talentAssessmentAI_qa', '/');
@@ -153,14 +153,23 @@ t('Y-ARCH-1', 'The Python backend is archived with a deprecation note and blocke
     return [$ok, 'old folder present=' . yn(is_dir($REPO . '/backend')) . ', README=' . yn($readme) . ", archived file over HTTP=$a, old path=$o"];
 });
 
-/* ------------------------------------------------------------ Y-LOC */
-t('Y-LOC-1', 'Screening form: State / City hidden for USA (no states), shown for India', function () use ($db, $admin) {
+/* --------------------------------t('Y-LOC-1', 'Screening form: State / City hidden for a country without states, shown for USA and India', function () use ($db, $admin) {
     // the Match page is a recruiter page: a recruiter assigned to a job opens it for that job
     $pair = $db->query("SELECT ja.source_material_id AS src, u.id AS uid FROM jd_assignments ja JOIN users u ON u.id=ja.assigned_to_user_id AND u.role IN ('recruiter','hr') AND u.is_active=1 ORDER BY ja.source_material_id DESC LIMIT 1")->fetch();
     if (!$pair) return [false, 'no job assigned to a recruiter in this database'];
-    $sid = 's17l' . bin2hex(random_bytes(8)); mksess((int)$pair['uid'], $sid);
-    $v = steps($sid, '/match?source_id=' . (int)$pair['src'], [['viewport' => [1400, 1000]], ['js' => '(function(){var c=document.getElementById("screeningModalCountry");if(!c||typeof scrDetailsCountryChanged!=="function")return "no form";var vis=function(id){var e=document.getElementById(id);return e&&e.style.display!=="none"?"shown":"hidden";};var r=[];["USA","India"].forEach(function(n){var has=[].some.call(c.options,function(o){return o.value===n;});if(!has){r.push(n+":missing");return;}c.value=n;scrDetailsCountryChanged();r.push(n+": state "+vis("screeningModalStateWrap")+", city "+vis("screeningModalCityWrap"));});return r.join("; ");})()']])['values'][1];
-    return [$v === 'USA: state hidden, city hidden; India: state shown, city shown', (string)$v];
+    // since W4 every listed country has states: add a temporary country with none (QA database only), removed below
+    $tmp = 'Hzy Testland ' . bin2hex(random_bytes(2));
+    $db->prepare("INSERT INTO location_master (country, state, city, sort_order, is_active) VALUES (?, '', '', 99, 1)")->execute([$tmp]);
+    try {
+        $sid = 's17l' . bin2hex(random_bytes(8)); mksess((int)$pair['uid'], $sid);
+        $v = steps($sid, '/match?source_id=' . (int)$pair['src'], [['viewport' => [1400, 1000]], ['js' => '(function(){var c=document.getElementById("screeningModalCountry");if(!c||typeof scrDetailsCountryChanged!=="function")return "no form";var vis=function(id){var e=document.getElementById(id);return e&&e.style.display!=="none"?"shown":"hidden";};var r=[];[' . json_encode($tmp) . ',"USA","India"].forEach(function(n,i){var has=[].some.call(c.options,function(o){return o.value===n;});var lbl=i===0?"NoStates":n;if(!has){r.push(lbl+":missing");return;}c.value=n;scrDetailsCountryChanged();r.push(lbl+": state "+vis("screeningModalStateWrap")+", city "+vis("screeningModalCityWrap"));});return r.join("; ");})()']])['values'][1];
+    } finally {
+        $db->prepare("DELETE FROM location_master WHERE country=? AND state='' AND city=''")->execute([$tmp]);
+    }
+    return [$v === 'NoStates: state hidden, city hidden; USA: state shown, city shown; India: state shown, city shown', (string)$v];
+});
+
+shown, city shown', (string)$v];
 });
 
 /* ------------------------------------------------------------ log + cleanup */

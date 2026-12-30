@@ -4205,6 +4205,41 @@ function ensure_client_fk_schema(PDO $db): void {
     }
 }
 
+function ensure_locations_intl_schema(PDO $db): void {
+    // W4 (2026_12_locations_intl_v1): add states / provinces and main cities for the countries other than India.
+    // Adds rows only (INSERT IGNORE on the unique country/state/city key); existing and Admin-edited rows are kept.
+    // Runs once: a city an Admin deletes later is not added back.
+    try {
+        $done = $db->prepare('SELECT 1 FROM schema_migrations WHERE version=?');
+        $done->execute(['2026_12_locations_intl_v1']);
+        if ($done->fetchColumn()) return;
+        $sortSt = $db->prepare("SELECT sort_order FROM location_master WHERE country=? AND state='' AND city='' LIMIT 1");
+        $ins = $db->prepare('INSERT IGNORE INTO location_master (country, state, city, sort_order) VALUES (?,?,?,?)');
+        $added = 0;
+        $db->beginTransaction();
+        foreach (location_master_intl_seed() as $country => $states) {
+            $sortSt->execute([$country]);
+            $sort = $sortSt->fetchColumn();
+            if ($sort === false) {
+                $sort = (int)$db->query('SELECT COALESCE(MAX(sort_order),0) + 1 FROM location_master')->fetchColumn();
+                $ins->execute([$country, '', '', $sort]);
+                $added += $ins->rowCount();
+            }
+            foreach ($states as $state => $cities) {
+                $ins->execute([$country, $state, '', (int)$sort]);
+                $added += $ins->rowCount();
+                foreach ($cities as $city) { $ins->execute([$country, $state, $city, (int)$sort]); $added += $ins->rowCount(); }
+            }
+        }
+        $db->prepare('INSERT IGNORE INTO schema_migrations (version) VALUES (?)')->execute(['2026_12_locations_intl_v1']);
+        $db->commit();
+        error_log("Hirenza locations_intl migration: {$added} location rows added");
+    } catch (Throwable $e) {
+        if ($db->inTransaction()) $db->rollBack();
+        error_log('Hirenza locations_intl migration failed: ' . $e->getMessage());
+    }
+}
+
 function ensure_p1_cleanup_schema(PDO $db): void {
     // FIX20 (2026_12_p1_cleanup_v1): remove the inactive leftover "P1" job priority when no job uses it.
     try {
@@ -5895,6 +5930,7 @@ function ensure_jd_assignment_schema(PDO $db): void {
     ensure_login_lockout_schema($db);
     ensure_client_fk_schema($db);
     ensure_p1_cleanup_schema($db);
+    ensure_locations_intl_schema($db);
 }
 
 /* ---------- Client interview workflow (L1 / L2 / L3) ---------- */
@@ -6372,6 +6408,127 @@ function screening_details_seed(): array {
     ];
 }
 
+/** W4 (2026_12_locations_intl_v1): states / provinces and main cities for the countries other than India.
+ *  Admins can add, rename, deactivate or delete cities afterwards under Administration > Master lists. */
+function location_master_intl_seed(): array {
+    return [
+        'USA' => [
+            'Alabama' => ['Birmingham', 'Huntsville', 'Montgomery'],
+            'Alaska' => ['Anchorage', 'Juneau'],
+            'Arizona' => ['Phoenix', 'Tucson', 'Scottsdale'],
+            'Arkansas' => ['Little Rock', 'Fayetteville'],
+            'California' => ['Los Angeles', 'San Francisco', 'San Jose', 'San Diego', 'Sacramento'],
+            'Colorado' => ['Denver', 'Boulder', 'Colorado Springs'],
+            'Connecticut' => ['Hartford', 'Stamford', 'New Haven'],
+            'Delaware' => ['Wilmington', 'Dover'],
+            'District of Columbia' => ['Washington'],
+            'Florida' => ['Miami', 'Tampa', 'Orlando', 'Jacksonville'],
+            'Georgia' => ['Atlanta', 'Alpharetta', 'Savannah'],
+            'Hawaii' => ['Honolulu'],
+            'Idaho' => ['Boise'],
+            'Illinois' => ['Chicago', 'Naperville', 'Springfield'],
+            'Indiana' => ['Indianapolis', 'Fort Wayne'],
+            'Iowa' => ['Des Moines', 'Cedar Rapids'],
+            'Kansas' => ['Wichita', 'Overland Park'],
+            'Kentucky' => ['Louisville', 'Lexington'],
+            'Louisiana' => ['New Orleans', 'Baton Rouge'],
+            'Maine' => ['Portland', 'Augusta'],
+            'Maryland' => ['Baltimore', 'Bethesda', 'Columbia'],
+            'Massachusetts' => ['Boston', 'Cambridge', 'Worcester'],
+            'Michigan' => ['Detroit', 'Ann Arbor', 'Grand Rapids'],
+            'Minnesota' => ['Minneapolis', 'Saint Paul'],
+            'Mississippi' => ['Jackson'],
+            'Missouri' => ['St. Louis', 'Kansas City'],
+            'Montana' => ['Billings', 'Helena'],
+            'Nebraska' => ['Omaha', 'Lincoln'],
+            'Nevada' => ['Las Vegas', 'Reno'],
+            'New Hampshire' => ['Manchester', 'Concord'],
+            'New Jersey' => ['Newark', 'Jersey City', 'Princeton', 'Edison'],
+            'New Mexico' => ['Albuquerque', 'Santa Fe'],
+            'New York' => ['New York City', 'Buffalo', 'Albany', 'Rochester'],
+            'North Carolina' => ['Charlotte', 'Raleigh', 'Durham'],
+            'North Dakota' => ['Fargo', 'Bismarck'],
+            'Ohio' => ['Columbus', 'Cleveland', 'Cincinnati'],
+            'Oklahoma' => ['Oklahoma City', 'Tulsa'],
+            'Oregon' => ['Portland', 'Salem'],
+            'Pennsylvania' => ['Philadelphia', 'Pittsburgh', 'Harrisburg'],
+            'Rhode Island' => ['Providence'],
+            'South Carolina' => ['Charleston', 'Columbia', 'Greenville'],
+            'South Dakota' => ['Sioux Falls', 'Pierre'],
+            'Tennessee' => ['Nashville', 'Memphis', 'Knoxville'],
+            'Texas' => ['Houston', 'Dallas', 'Austin', 'San Antonio', 'Plano'],
+            'Utah' => ['Salt Lake City', 'Provo'],
+            'Vermont' => ['Burlington', 'Montpelier'],
+            'Virginia' => ['Richmond', 'Arlington', 'Reston', 'Virginia Beach'],
+            'Washington' => ['Seattle', 'Redmond', 'Bellevue', 'Spokane'],
+            'West Virginia' => ['Charleston'],
+            'Wisconsin' => ['Milwaukee', 'Madison'],
+            'Wyoming' => ['Cheyenne'],
+        ],
+        'UK' => [
+            'England' => ['London', 'Manchester', 'Birmingham', 'Leeds', 'Bristol', 'Cambridge', 'Oxford', 'Reading'],
+            'Scotland' => ['Edinburgh', 'Glasgow', 'Aberdeen'],
+            'Wales' => ['Cardiff', 'Swansea'],
+            'Northern Ireland' => ['Belfast'],
+        ],
+        'Canada' => [
+            'Alberta' => ['Calgary', 'Edmonton'],
+            'British Columbia' => ['Vancouver', 'Victoria', 'Surrey'],
+            'Manitoba' => ['Winnipeg'],
+            'New Brunswick' => ['Moncton', 'Fredericton'],
+            'Newfoundland and Labrador' => ["St. John's"],
+            'Northwest Territories' => ['Yellowknife'],
+            'Nova Scotia' => ['Halifax'],
+            'Nunavut' => ['Iqaluit'],
+            'Ontario' => ['Toronto', 'Ottawa', 'Mississauga', 'Waterloo', 'Brampton'],
+            'Prince Edward Island' => ['Charlottetown'],
+            'Quebec' => ['Montreal', 'Quebec City'],
+            'Saskatchewan' => ['Saskatoon', 'Regina'],
+            'Yukon' => ['Whitehorse'],
+        ],
+        'Australia' => [
+            'Australian Capital Territory' => ['Canberra'],
+            'New South Wales' => ['Sydney', 'Newcastle'],
+            'Northern Territory' => ['Darwin'],
+            'Queensland' => ['Brisbane', 'Gold Coast'],
+            'South Australia' => ['Adelaide'],
+            'Tasmania' => ['Hobart'],
+            'Victoria' => ['Melbourne', 'Geelong'],
+            'Western Australia' => ['Perth'],
+        ],
+        'Germany' => [
+            'Baden-Württemberg' => ['Stuttgart', 'Karlsruhe', 'Mannheim'],
+            'Bavaria' => ['Munich', 'Nuremberg'],
+            'Berlin' => ['Berlin'],
+            'Brandenburg' => ['Potsdam'],
+            'Bremen' => ['Bremen'],
+            'Hamburg' => ['Hamburg'],
+            'Hesse' => ['Frankfurt', 'Wiesbaden', 'Darmstadt'],
+            'Lower Saxony' => ['Hanover', 'Braunschweig'],
+            'Mecklenburg-Vorpommern' => ['Rostock', 'Schwerin'],
+            'North Rhine-Westphalia' => ['Cologne', 'Düsseldorf', 'Dortmund', 'Essen'],
+            'Rhineland-Palatinate' => ['Mainz'],
+            'Saarland' => ['Saarbrücken'],
+            'Saxony' => ['Dresden', 'Leipzig'],
+            'Saxony-Anhalt' => ['Magdeburg', 'Halle'],
+            'Schleswig-Holstein' => ['Kiel'],
+            'Thuringia' => ['Erfurt', 'Jena'],
+        ],
+        'Singapore' => [
+            'Singapore' => ['Singapore'],
+        ],
+        'UAE' => [
+            'Abu Dhabi' => ['Abu Dhabi', 'Al Ain'],
+            'Ajman' => ['Ajman'],
+            'Dubai' => ['Dubai'],
+            'Fujairah' => ['Fujairah'],
+            'Ras Al Khaimah' => ['Ras Al Khaimah'],
+            'Sharjah' => ['Sharjah'],
+            'Umm Al Quwain' => ['Umm Al Quwain'],
+        ],
+    ];
+}
+
 function location_master_seed(): array {
     return [
         'India' => [
@@ -6408,8 +6565,7 @@ function location_master_seed(): array {
             'Uttarakhand' => ['Dehradun', 'Haridwar'],
             'West Bengal' => ['Kolkata', 'Durgapur', 'Siliguri'],
         ],
-        'USA' => [], 'UK' => [], 'Canada' => [], 'Australia' => [], 'Germany' => [], 'Singapore' => [], 'UAE' => [],
-    ];
+    ] + location_master_intl_seed();
 }
 
 function ensure_screening_details_master(PDO $db): void {
