@@ -8,7 +8,7 @@ NAME=talentAssessmentAI_qa; DB=hz_qa; BASE=http://localhost/$NAME
 OUT=$T/results; mkdir -p "$OUT"
 bash "$T/build-qa.sh" $NAME $DB || exit 1
 fail=0
-for s in K L M N O A B C D E F G H I P Q R S T U V W; do   # same order as the release runs
+for s in K L M N O A B C D E F G H I P Q R S T U V W X; do   # same order as the release runs
   log=$OUT/suite-$s.log
   ( cd "$T/suites/$s" && $P tests.php $BASE $DB > "$log" 2>&1 ); rc=$?
   echo "suite $s: $(tail -1 "$log")"
