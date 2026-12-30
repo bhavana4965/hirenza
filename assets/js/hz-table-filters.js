@@ -249,6 +249,20 @@
             search.setAttribute("aria-label", search.placeholder);
             toolbar.appendChild(search);
         }
+        // FIX19b: no search box configured -> a search on the Candidate / Name / Team Member column only, if there is one.
+        var nameIdx = -1;
+        if (cfg.search === false && cfg.nameSearch !== false) {
+            var nameWant = typeof cfg.nameSearch === "string" ? [norm(cfg.nameSearch).toLowerCase()] : ["candidate", "candidate name", "name", "full name", "team member"];
+            headers.forEach(function (h, i) { if (nameIdx === -1 && nameWant.indexOf(h.toLowerCase()) !== -1) nameIdx = i; });
+            if (nameIdx !== -1) {
+                search = document.createElement("input");
+                search.type = "search";
+                search.className = "hz-tf-search hz-tf-name";
+                search.placeholder = "Search " + headers[nameIdx].toLowerCase() + "...";
+                search.setAttribute("aria-label", search.placeholder);
+                toolbar.appendChild(search);
+            }
+        }
         var noMatch = document.createElement("tr");
         noMatch.className = "hz-tf-nomatch";
         noMatch.style.display = "none";
@@ -273,7 +287,8 @@
             var active = filters.map(function (f) { return { f: f, sel: f.dd.selected() }; }).filter(function (a) { return a.sel.length > 0; });
             var shown = 0;
             rows.forEach(function (tr) {
-                var ok = !q || norm(tr.textContent).toLowerCase().indexOf(q) !== -1;
+                var hay = nameIdx !== -1 ? norm((cellAt(tr, nameIdx) || {}).textContent) : norm(tr.textContent);
+                var ok = !q || hay.toLowerCase().indexOf(q) !== -1;
                 for (var i = 0; ok && i < active.length; i++) {
                     var vals = tr["_hzTf" + active[i].f.idx] || [];
                     ok = vals.some(function (v) { return active[i].sel.indexOf(v) !== -1; });
@@ -393,9 +408,10 @@
         if (document.getElementById("hzClampStyles")) return;
         var st = document.createElement("style");
         st.id = "hzClampStyles";
-        st.textContent = ".hz-clamp-in{display:-webkit-box!important;-webkit-box-orient:vertical!important;-webkit-line-clamp:1;line-clamp:1;overflow:hidden!important;max-width:26em;overflow-wrap:break-word}"
+        st.textContent = ".hz-clamp-in{display:-webkit-box!important;-webkit-box-orient:vertical!important;-webkit-line-clamp:1;line-clamp:1;overflow:hidden!important;width:0;min-width:100%;overflow-wrap:break-word}"
+            + "td[data-hz-sz]::before{content:attr(data-hz-sz);display:block;height:0;overflow:hidden;visibility:hidden;max-width:26em;pointer-events:none}"
             + ".hz-clamp-in>div,.hz-clamp-in>p{display:inline!important;margin:0!important}.hz-clamp-in>div::before,.hz-clamp-in>p::before{content:\" \"}.hz-clamp-in br{display:none}"
-            + ".hz-clamp-in.is-cut{cursor:help}";
+            + ".hz-clamp-in.is-cut{cursor:pointer}";
         (document.head || document.documentElement).appendChild(st);
     })();
     function fullText(el) {
@@ -422,6 +438,7 @@
         inner.className = "hz-clamp-in";
         while (td.firstChild) inner.appendChild(td.firstChild);
         td.appendChild(inner);
+        td.setAttribute("data-hz-sz", String(inner.textContent || "").replace(/s+/g, " ").trim());
     }
     function isCut(el) { return el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1; }
     // Tooltip only when something is hidden; measured on hover so hidden tabs and resized windows are right.
@@ -437,7 +454,36 @@
             el.removeAttribute("title");
         }
     }, true);
+    // FIX19b: a table with no data shows the empty-state picture above its own message
+    // (a single full-width row whose text starts "No ...", "Nothing ...", "None ..." or "There are no ...").
+    var EMPTY_RE = /^(no|nothing|none|there (are|is) no)\b|\bno (records|data|results)\b/i;
+    var EMPTY_SVG = '<svg class="hz-empty-img" width="120" height="96" viewBox="0 0 120 96" fill="none" aria-hidden="true" focusable="false">'
+        + '<ellipse cx="60" cy="86" rx="44" ry="6" fill="#ece7f8"/>'
+        + '<path d="M22 50 L34 22 H86 L98 50" stroke="#b9aee6" stroke-width="3" stroke-linejoin="round" fill="#f6f3ff"/>'
+        + '<rect x="22" y="50" width="76" height="30" rx="6" fill="#fff" stroke="#b9aee6" stroke-width="3"/>'
+        + '<path d="M22 50 H44 C44 58 50 62 60 62 C70 62 76 58 76 50 H98" stroke="#b9aee6" stroke-width="3" stroke-linejoin="round" fill="none"/>'
+        + '<path d="M48 34 H72 M52 41 H68" stroke="#d6cdf5" stroke-width="3" stroke-linecap="round"/>'
+        + '<circle cx="92" cy="16" r="3" fill="#d6cdf5"/><circle cx="26" cy="12" r="2" fill="#d6cdf5"/></svg>';
+    function emptyRow(tr) {
+        if (tr._hzEmpty) return;
+        var td = tr.cells && tr.cells.length === 1 ? tr.cells[0] : null;
+        if (!td || (td.colSpan || 1) < 2 || td.tagName !== "TD") return;
+        var txt = String(td.textContent || "").replace(/\s+/g, " ").trim();
+        if (!txt || txt.length > 300 || !EMPTY_RE.test(txt)) return;
+        if (td.querySelector(".hz-empty-state,img,svg,table,form,input,select,textarea") || td.closest("[data-hz-noempty]")) return;
+        tr._hzEmpty = true;
+        var box = document.createElement("div");
+        box.className = "hz-empty-state";
+        box.style.cssText = "display:flex;flex-direction:column;align-items:center;gap:8px;padding:22px 12px;text-align:center";
+        box.innerHTML = EMPTY_SVG;
+        var msg = document.createElement("div");
+        msg.className = "muted small";
+        while (td.firstChild) msg.appendChild(td.firstChild);
+        box.appendChild(msg);
+        td.appendChild(box);
+    }
     function run(root) {
+        (root || document).querySelectorAll("table tr").forEach(emptyRow);
         (root || document).querySelectorAll("table td").forEach(clampCell);
     }
     var pending = null;

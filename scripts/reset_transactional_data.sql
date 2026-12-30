@@ -54,6 +54,9 @@ DELETE FROM jd_screening_questions;
 DELETE FROM jd_assignments;
 DELETE FROM skill_matrices;
 DELETE FROM jd_uploads;
+-- Sign-in lockout state (FIX19): failure counts for unknown emails, and any current lock on kept users.
+DELETE FROM login_throttle;
+UPDATE users SET failed_login_count = 0, locked_until = NULL;
 
 -- User-created role templates (system templates are kept)
 DELETE FROM role_templates WHERE is_system = 0;
