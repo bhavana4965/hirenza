@@ -12,9 +12,12 @@
 --   location_master      -> countries / states / cities
 --   role_templates       -> system role templates (is_system = 1)
 --   schema_migrations    -> applied database migrations (never delete)
+--   audit_log            -> audit trail (who changed users, clients, candidate closures/reopens);
+--                           kept by default, and this reset itself is recorded in it.
+--                           To clear it too, see OPTIONAL 0) below.
 --
 -- DELETES (transactional data), child tables first:
---   audit_log, recruiter_notifications, onboarding_feedback, candidate_interviews,
+--   recruiter_notifications, onboarding_feedback, candidate_interviews,
 --   assessment_invitations, candidate_evaluation_reports,
 --   assessment_generations, job_match_results, candidate_resumes,
 --   jd_screening_questions, jd_assignments, skill_matrices, jd_uploads,
@@ -31,10 +34,6 @@
 
 -- Uses DELETE (not TRUNCATE) in child-before-parent order, so it works with
 -- foreign key checks ON (e.g. phpMyAdmin's "Enable foreign key checks" option).
-
--- Audit trail (who changed users, clients, candidate closures/reopens).
--- Keep it instead if your policy requires the history: comment out the next line.
-DELETE FROM audit_log;
 
 -- Notifications and post-selection data
 DELETE FROM recruiter_notifications;
@@ -60,7 +59,6 @@ DELETE FROM jd_uploads;
 DELETE FROM role_templates WHERE is_system = 0;
 
 -- Restart ID numbering at 1 for the emptied tables
-ALTER TABLE audit_log AUTO_INCREMENT = 1;
 ALTER TABLE recruiter_notifications AUTO_INCREMENT = 1;
 ALTER TABLE onboarding_feedback AUTO_INCREMENT = 1;
 ALTER TABLE candidate_interviews AUTO_INCREMENT = 1;
@@ -74,9 +72,18 @@ ALTER TABLE jd_assignments AUTO_INCREMENT = 1;
 ALTER TABLE skill_matrices AUTO_INCREMENT = 1;
 ALTER TABLE jd_uploads AUTO_INCREMENT = 1;
 
+-- Record the reset in the (kept) audit trail.
+INSERT INTO audit_log (action, entity_type, details, created_at)
+VALUES ('transactional_data_reset', 'system', '{"source":"scripts/reset_transactional_data.sql"}', NOW());
+
 -- ---------------------------------------------------------------------
 -- OPTIONAL (uncomment only if needed)
 -- ---------------------------------------------------------------------
+-- 0) Also clear the audit trail. Only if your retention policy allows it; the app already
+--    removes entries older than the retention period every day (Admin > Audit Log).
+-- DELETE FROM audit_log;
+-- ALTER TABLE audit_log AUTO_INCREMENT = 1;
+
 -- 1) Remove clients added later (from Upload JD or the Admin > Clients screen);
 --    keep only the 4 original clients. Safe after the deletes above (no jobs refer to them):
 -- DELETE FROM clients
@@ -89,7 +96,7 @@ ALTER TABLE jd_uploads AUTO_INCREMENT = 1;
 --    them in Admin > User Management instead (keeps their history).
 
 -- ---------------------------------------------------------------------
--- Verify: every transactional table should return 0
+-- Verify: every transactional table should return 0 (audit_log is kept: it shows its row count)
 -- ---------------------------------------------------------------------
 SELECT 'jd_uploads' AS table_name, COUNT(*) AS row_count FROM jd_uploads
 UNION ALL SELECT 'jd_assignments', COUNT(*) FROM jd_assignments
@@ -103,7 +110,7 @@ UNION ALL SELECT 'candidate_evaluation_reports', COUNT(*) FROM candidate_evaluat
 UNION ALL SELECT 'candidate_interviews', COUNT(*) FROM candidate_interviews
 UNION ALL SELECT 'onboarding_feedback', COUNT(*) FROM onboarding_feedback
 UNION ALL SELECT 'recruiter_notifications', COUNT(*) FROM recruiter_notifications
-UNION ALL SELECT 'audit_log', COUNT(*) FROM audit_log;
+UNION ALL SELECT 'audit_log (kept)', COUNT(*) FROM audit_log;
 
 -- NOTE: uploaded files are stored on disk, not in the database. To clear them too,
 -- empty these folders (keep the folders themselves):
