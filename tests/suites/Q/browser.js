@@ -14,8 +14,9 @@ const prof = fs.mkdtempSync(path.join(os.tmpdir(), 'edge_q_'));
 const edge = spawn(EDGE, ['--headless=new', '--disable-gpu', '--no-first-run', '--no-default-browser-check', `--remote-debugging-port=${port}`, `--user-data-dir=${prof}`, '--window-size=1400,1000', 'about:blank'], { stdio: 'ignore' });
 const out = {};
 const sleep = ms => new Promise(r => setTimeout(r, ms));
-const killAll = () => { try { edge.kill(); } catch (_) {} setTimeout(() => { try { fs.rmSync(prof, { recursive: true, force: true }); } catch (_) {} }, 1500); };
-const timer = setTimeout(() => { out.error = 'timeout'; console.log(JSON.stringify(out)); killAll(); process.exit(1); }, 90000);
+// Closes Edge, removes its temporary profile (retrying while Edge still holds files), then exits with the given code.
+const killAll = (code) => { try { edge.kill(); } catch (_) {} let tries = 0; const rm = () => { try { fs.rmSync(prof, { recursive: true, force: true }); } catch (_) {} if (fs.existsSync(prof) && ++tries < 20) { setTimeout(rm, 500); return; } process.exit(code); }; setTimeout(rm, 500); };
+const timer = setTimeout(() => { out.error = 'timeout'; console.log(JSON.stringify(out)); killAll(1); }, 90000);
 
 (async () => {
   let ws;
@@ -120,5 +121,5 @@ const timer = setTimeout(() => { out.error = 'timeout'; console.log(JSON.stringi
     out.fileCleared = await ev('document.getElementById("profileImageInput").files.length===0');
   }
   console.log(JSON.stringify(out));
-  clearTimeout(timer); sock.close(); killAll(); setTimeout(() => process.exit(0), 300);
-})().catch(e => { out.error = String(e && e.message || e); console.log(JSON.stringify(out)); clearTimeout(timer); killAll(); setTimeout(() => process.exit(1), 300); });
+  clearTimeout(timer); sock.close(); killAll(0);
+})().catch(e => { out.error = String(e && e.message || e); console.log(JSON.stringify(out)); clearTimeout(timer); killAll(1); });

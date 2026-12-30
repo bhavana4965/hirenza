@@ -286,9 +286,11 @@ t('AM-21', 'Team Matrix: Avg Score column not clipped at 1440 px (table fits or 
     if (!is_file($edge)) return [has($b, '#teamMatrixTable th{white-space:normal'), 'Edge not found; markup check only'];
     $f = 'k5_measure_' . bin2hex(random_bytes(4)) . '.html';
     file_put_contents("$APPDIR/$f", '<!doctype html><html><body style="margin:0"><iframe id="f" style="width:1440px;height:900px;border:0"></iframe><pre id="r">pending</pre><script>var f=document.getElementById("f");f.src="qa_shot.php?sid=' . $S['admin'] . '&to=team-matrix";f.onload=function(){var w=f.contentWindow;if(w.hzTabShow)w.hzTabShow("teamMatrixPanel");setTimeout(function(){var d=f.contentDocument,t=d.getElementById("teamMatrixTable"),p=t.parentElement,th=[].slice.call(t.querySelectorAll("th")).pop().getBoundingClientRect(),pr=p.getBoundingClientRect();document.getElementById("r").textContent="lastTh="+Math.round(th.right)+" wrapRight="+Math.round(pr.right)+" wrapScroll="+p.scrollWidth+" wrapClient="+p.clientWidth+" ox="+getComputedStyle(p).overflowX;},2000);};</script></body></html>');
-    $cmd = '"' . $edge . '" --headless=new --disable-gpu --no-first-run --user-data-dir="' . sys_get_temp_dir() . '/edge_k5_' . bin2hex(random_bytes(4)) . '" --window-size=1480,1000 --virtual-time-budget=15000 --dump-dom "' . $BASE . '/' . $f . '" 2>NUL';
+    $prof = sys_get_temp_dir() . '/edge_k5_' . bin2hex(random_bytes(4));
+    $cmd = '"' . $edge . '" --headless=new --disable-gpu --no-first-run --user-data-dir="' . $prof . '" --window-size=1480,1000 --virtual-time-budget=15000 --dump-dom "' . $BASE . '/' . $f . '" 2>NUL';
     $dom = run_limited(str_replace(' 2>NUL', '', $cmd), 60);
     @unlink("$APPDIR/$f");
+    for ($i = 0; $i < 10 && is_dir($prof); $i++) { exec('rmdir /s /q ' . escapeshellarg(str_replace('/', DIRECTORY_SEPARATOR, $prof)) . ' 2>NUL'); if (is_dir($prof)) usleep(500000); } // remove the temporary Edge profile
     if (!preg_match('/lastTh=(\d+) wrapRight=(\d+) wrapScroll=(\d+) wrapClient=(\d+) ox=(\w+)/', $dom, $m)) return [false, 'no measurement'];
     // fits, or scrolls sideways inside its own box while the box stays inside the 1440 px page (as the title says)
     $fits = (int)$m[1] <= (int)$m[2] + 1 && (int)$m[3] <= (int)$m[4] + 1;
